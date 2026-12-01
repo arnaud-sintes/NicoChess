@@ -5,6 +5,60 @@ and as the version of the Android app. Each release is a tag `vX.Y.Z` on GitHub 
 (see `scripts/release.ps1`). Versions follow semantic versioning while the project is below 1.0: a new
 minor number may change behaviour, a patch number only fixes things.
 
+## 0.12.0
+
+**Not tried at a real board with this version.** What is below was measured on the eleven games recorded on 2026-11-30
+with the pipeline described here (replayed through the tracker, and judged against games read from the pictures by two
+independent readers), and on synthetic pictures in the tests. Those games were also what the fixes were tuned on, so they
+are not an independent test: play some games and look at the notices.
+
+**The pictures are recorded in full, and as video.** `--record-all` kept only about half of the pictures with two cameras
+(a single writer thread could not keep up). Every picture of every camera is now kept as captured, with the time it was
+captured, by several writer threads and queues that are bounded by memory (`--record-budget`, 2 GB by default) and never
+by a count; a picture that cannot be kept is told in the recording (`gap`), never lost silently. With an `ffmpeg` (next to
+the program, on the PATH, or `--ffmpeg <path>`) the pictures are written as one H.264 video per camera, about twenty times
+smaller than JPEG files (`--no-video` keeps JPEG files). **`ffmpeg` is not part of the packages**: without one the
+recording is JPEG files as before, and a recording made as video needs the same `ffmpeg` to be replayed. Recording format 7
+(formats 2 to 6 are still read).
+
+**The tracker runs on its own thread, fed by a queue that never drops.** Each camera has a capture thread that stamps its
+pictures; the tracker looks on its own analysis thread, and what changes it (a typed move, an undo, a position set by hand)
+is a message to that thread, in order. The pictures of the cameras and of the depth view are paired by the time they were
+captured, within a tolerance, instead of "the latest of each". Each picture is tagged (a duplicate of the last, a hand over
+many squares). While the analysis is behind, the look at a picture that is the same as the last may be skipped (`--thin
+never|behind|always`); nothing is dropped. The recording says how old each picture was when it was looked at and how long
+a look took (about 2 ms in the games of 2026-11-30, with nothing waiting for long).
+
+**The tracker, from what the recordings of 2026-11-30 showed.**
+
+- A hand that still carries a piece is waited for: a move that leads only by the soft margin, or a large misfit put down to
+  the models being out of date, is no longer accepted while a hand covers a square it changes (the rook "landing" on a
+  square under the hand).
+- A move that the picture does not show is never made up for the other side: a knight out and back, which hands the turn
+  over, costs a lot, and a move whose two squares the picture plainly shows unchanged is not taken.
+- The long search (after half a second of being unsure) goes to sixteen moves instead of eight and stops at the first
+  number that explains the board, once a second at most, for blitz games that play many moves between two still pictures.
+- The squares are not learned from a board that does not look like the position they are learned from (a hand over the
+  board, or pieces not at the start): with a few doubtful squares the program waits seven seconds for the board to look
+  right and then learns from the least doubtful picture it saw; with many it learns nothing and the page says that the
+  pieces are not at the start. This waiting time was chosen from four recordings only.
+- A board that matches no legal move for a while now shows a notice (check for a swapped piece or one on the wrong
+  square, then enter the moves) instead of the program inventing moves. A swapped piece (a knight where the bishop belongs)
+  still cannot be followed: only the colours of the squares are seen.
+- A loop in the long search is fixed: a longer explanation could replace a shorter one that its own ancestors included,
+  and reading its moves then never ended and filled the memory.
+
+On the games of 2026-11-30 read from the pictures: the control (a full game without error) is followed exactly as before;
+two blitz games and a game with a hand over the board are followed to the end with no invented move (before, the two
+blitz games were lost after a few moves and the third ended on a wrong move); one game is followed to the end with three late invented moves; one blitz game that already
+had five moves played when it was recorded is not followed (nothing is invented, and the notice is shown).
+
+**Replay and tools.** `--replay-all` feeds a recording every picture, `--replay-thin` skips the looks that `--thin` would
+skip live, and `--replay-free` never puts the tracker back on the position of the live game, so that it lives with its own
+decisions as a changed program would. In `tools/groundtruth` (examples, not shipped): `keyframes` and `legal` for reading a
+real game from a recording, `compare` to judge the live decisions against it, and `regress`, a table of every recording that
+has a truth, to judge a change of the tracker.
+
 ## 0.11.1
 
 **Replay on a wide screen no longer overlaps.** On a screen 1240 px wide or more the replay (board on the left, controls
