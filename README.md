@@ -58,7 +58,8 @@ moves played between two pictures) by how well the picture fits, and takes the l
 
 **With a camera:** double-click **Start NicoChess.bat** (`Start NicoChess.bat 1` uses camera number 1; on the command
 line `--device N --width 1280 --height 720`, `--probe` lists what the cameras offer). Set up the pieces, calibrate, and
-press **Start game** with the pieces in their starting positions, because that is what the squares are learned from.
+press **Start game** with the pieces in their starting positions, because that is what the squares are learned from
+(a hand on the board is waited for, and if the pieces are plainly not at the start the page says so and learns nothing).
 Use **Picture** on the Calibrate tab to turn the picture or adjust the contrast. A phone or tablet on the same network
 opens the address that the program prints: the first page controls, the others only watch.
 
@@ -92,6 +93,7 @@ nicochess --replay recordings\2026-11-16_11-30-05 --replay-verbose
 nicochess --replay recordings --margin 9 --max-excess 80     # all the recordings, with other tuning values
 nicochess --record-all --ffmpeg C:\tools\ffmpeg\bin\ffmpeg.exe   # every picture of every camera, as video: five to twenty times smaller
 nicochess --replay recordings\2026-11-16_11-30-05 --replay-all   # a --record-all recording, picture by picture instead of as the tracker saw it
+nicochess --replay recordings\2026-11-16_11-30-05 --replay-free  # a free run: the tracker is never put back on the live game's position
 nicochess --replay recordings\2026-11-16_11-30-05 --replay-thin  # skip the looks at pictures that are the same as the last one looked at (see ENVIRONMENT.md)
 nicochess --thin never                  # live: never skip a look (default: only while the analysis is behind the cameras)
 ```

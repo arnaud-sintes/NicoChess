@@ -227,6 +227,20 @@ pub fn replay_folder(folder: &Path, overrides: &TrackerOverrides, verbose: bool)
 
 /// Replays one recording, feeding the tracker as `feed` says.
 pub fn replay_folder_with(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed: Feed) -> Result<Report> {
+    replay_inner(folder, overrides, verbose, feed, false)
+}
+
+/// Replays one recording in FREE RUN: the tracker is never put back on the position the live game was in (the usual
+/// replay does that at every move the live program found, so that one wrong detection does not hide what comes after
+/// it). Here the tracker lives with its own decisions from the start position to the end, as a new program would on
+/// the same pictures, and `Report::detections` is the game it recorded. This is what a change of the tracker is
+/// judged by (`tools/groundtruth` `regress`). Moves typed by hand, undo and doubts of the live game are not applied,
+/// since they were answers to what the live tracker had done.
+pub fn replay_folder_free(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed: Feed) -> Result<Report> {
+    replay_inner(folder, overrides, verbose, feed, true)
+}
+
+fn replay_inner(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed: Feed, free: bool) -> Result<Report> {
     let session_path = folder.join("session.json");
     let meta: SessionMeta =
         serde_json::from_slice(&std::fs::read(&session_path).with_context(|| format!("cannot read {}", session_path.display()))?)
@@ -584,6 +598,7 @@ pub fn replay_folder_with(folder: &Path, overrides: &TrackerOverrides, verbose: 
                     );
                 }
             }
+            "detect" if free => summary.live_found += 1,
             "detect" => {
                 summary.live_found += 1;
                 let moves = event.data["san"]
@@ -597,6 +612,13 @@ pub fn replay_folder_with(folder: &Path, overrides: &TrackerOverrides, verbose: 
                 } else if verbose {
                     let _ = writeln!(text, "{:>8.1}s  live found {moves}; the replay agrees", event.t);
                 }
+            }
+            "manual" | "undo" | "promotion" | "doubt" if free => {
+                // An answer of a person to what the live tracker had done: it means nothing to a tracker that is not
+                // the live one.
+                summary.live_typed += usize::from(event.kind == "manual");
+                summary.live_undone += usize::from(event.kind == "undo");
+                let _ = writeln!(text, "{:>8.1}s  {} during the game (not applied in a free run)", event.t, event.kind);
             }
             "manual" => {
                 summary.live_typed += 1;
@@ -809,11 +831,15 @@ fn checkpoint(tracker: &mut Tracker, fen: &str) -> Result<bool> {
 }
 
 /// Replays a recording folder, or every recording in a folder that holds some. Prints the reports.
-pub fn run(path: &Path, overrides: &TrackerOverrides, verbose: bool, feed: Feed) -> Result<()> {
+pub fn run(path: &Path, overrides: &TrackerOverrides, verbose: bool, feed: Feed, free: bool) -> Result<()> {
     let folders = recordings_in(path)?;
     let mut total = Summary::default();
     for folder in &folders {
-        let report = replay_folder_with(folder, overrides, verbose, feed)?;
+        let report = if free {
+            replay_folder_free(folder, overrides, verbose, feed)?
+        } else {
+            replay_folder_with(folder, overrides, verbose, feed)?
+        };
         print!("{}", report.text);
         println!();
         total.pictures += report.summary.pictures;

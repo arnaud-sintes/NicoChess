@@ -122,6 +122,30 @@ lost about half of them, before the recorder got several writers and the queues 
 those can miss moves that the live run saw: on `2026-11-24_13-36-23`, whose live run found all 27 moves, a replay found
 23. Record new games with `--record-all`.
 
+### The regression table: `regress`
+
+`regress` runs every recording that has a truth through the tracker in a FREE RUN (`replay::replay_folder_free`,
+`nicochess --replay <folder> --replay-free`: the tracker is never put back on the live game's position, so what it
+decides on its own can be set beside the truth to the end of the game) and prints one line for each:
+
+    cargo run --release --example regress -- --ffmpeg <ffmpeg.exe> [--jobs 3] [--only 13-24-09,13-28-31] [--json out.json]
+
+| column | meaning |
+|---|---|
+| `truth`, `tracker` | plies of the truth (up to a swapped piece, if there is one) and plies the tracker recorded |
+| `followed` | the highest ply of the truth whose position the tracker reached |
+| `off` | plies of the tracker that lead to a position the truth never had (invented moves). The plies of one keyframe are in an order that no picture shows, so a position in the middle of such a group counts as on the truth if a subset of the group's plies leads to it; the same for the plies the tracker found in one burst when the burst ends on a position of the truth (it may span several keyframes: the readers saw pictures where the tracker saw one) |
+| `first off` | the first such ply, with the time of its detection (`--json` lists them all) |
+| `final` | whether the tracker ended in the truth's last position (not for a game with a swapped piece) |
+| `after swap` | plies the tracker recorded after a swapped piece moved: it cannot follow the game from there, and should invent nothing |
+
+The cases are listed in `CASES` in `regress.rs`: the games of 2026-11-30 with a truth read from the pictures
+(`recordings/truth/2026-11-30_<name>.truth.json`), the control (`13-14-24`, a full game without error, truth = its saved
+game) and games only run for information: 13-08-55 and 13-21-37 (their truth is the saved game, which is wrong in places:
+in 13-08-55 the board is the same from 175 s to the end, and the saved game has about 27 invented moves there) and the
+two games set up by mistake with a swapped knight and bishop (13-01-23, 13-03-13). To add a game add a line there. A
+change of the tracker is accepted when the control stays `52/52` with `off 0`, and no judged game gets worse.
+
 `keyframes` writes into the output folder (keep it outside the repository):
 
 - `kf000.jpg`, ...: the board from above, white at the bottom, a-file on the left, files and ranks written around it, 80

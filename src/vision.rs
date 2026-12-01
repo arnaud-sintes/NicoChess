@@ -326,6 +326,28 @@ fn stat_of(vectors: &[[f32; DIM]]) -> Option<Stat> {
     Some(Stat { mean, var, weight: n.min(WINDOW) })
 }
 
+/// The same from the median and the median absolute deviation, which a few squares that are not what they were taken
+/// for (a pawn that has already moved) do not shift: what `Models::doubts_about` judges a square by.
+fn robust_stat_of(vectors: &[[f32; DIM]]) -> Option<Stat> {
+    if vectors.is_empty() {
+        return None;
+    }
+    let median = |mut values: Vec<f32>| -> f32 {
+        values.sort_by(f32::total_cmp);
+        let n = values.len();
+        if n % 2 == 1 { values[n / 2] } else { 0.5 * (values[n / 2 - 1] + values[n / 2]) }
+    };
+    let mut mean = [0.0f32; DIM];
+    let mut var = [0.0f32; DIM];
+    for d in 0..DIM {
+        mean[d] = median(vectors.iter().map(|v| v[d]).collect());
+        let mad = median(vectors.iter().map(|v| (v[d] - mean[d]).abs()).collect());
+        let sd = 1.4826 * mad;
+        var[d] = (sd * sd).max(NOISE_SD[d] * NOISE_SD[d]);
+    }
+    Some(Stat { mean, var, weight: (vectors.len() as f32).min(WINDOW) })
+}
+
 /// The cost of seeing `v` where `stat` is expected: the negative log-likelihood, in nats (so costs add up
 /// over squares, and a difference of a few nats between two explanations is a real preference).
 fn nll_of(stat: &Stat, v: &[f32; DIM]) -> f32 {
@@ -445,6 +467,41 @@ impl Models {
             }
         }
         Ok(models)
+    }
+
+    /// For each square, how much more its picture looks like another content than like the one the position says it has
+    /// (in nats; positive: it looks like another). Judged against the other squares of the same picture that are said to
+    /// hold each content, leaving the square itself out, so that no square vouches for itself. When the board is not in
+    /// the position the models are about to learn from (a piece moved, or swapped between colours), the squares that are not
+    /// as said stand out.
+    pub fn doubts_about(features: &[Features], labels: &Grid) -> Vec<f32> {
+        let mut out = vec![0.0f32; features.len().min(64)];
+        for square in 0..out.len() {
+            let own = labels[square].index();
+            let mut costs = [f32::INFINITY; 3];
+            for cell in Cell::ALL {
+                let c = cell.index();
+                // The squares of the same shade that are said to hold this content; the other shade as well when too few.
+                let pick = |same_shade: bool| -> Vec<[f32; DIM]> {
+                    (0..out.len())
+                        .filter(|&other| other != square && labels[other].index() == c && (!same_shade || shade(other) == shade(square)))
+                        .map(|other| features[other].v)
+                        .collect()
+                };
+                let mut group = pick(true);
+                if group.len() < 4 {
+                    group = pick(false);
+                }
+                if let Some(stat) = robust_stat_of(&group) {
+                    costs[c] = nll_of(&stat, &features[square].v);
+                }
+            }
+            let other = (0..3).filter(|&c| c != own).map(|c| costs[c]).fold(f32::INFINITY, f32::min);
+            if costs[own].is_finite() && other.is_finite() {
+                out[square] = costs[own] - other;
+            }
+        }
+        out
     }
 
     /// The model of a square for a content: its own, else the one of its kind (less sure of itself).

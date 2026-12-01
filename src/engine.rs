@@ -80,6 +80,17 @@ const SIZE_NOTICE: &str =
     "The camera picture is not the size it had when the board was calibrated (another camera or resolution): calibrate again.";
 const SIZE_NOTICE_SECOND: &str = "The picture of the second camera is not the size it had when the board was calibrated on it (another camera or resolution): calibrate it again.";
 
+/// Shown while the board shows something that no legal moves explain, not even a long run of them (see
+/// `Tracker::mismatch`). Only the colours of the squares are seen, so a swapped piece (a knight where the bishop should
+/// be) cannot be seen, and its first move cannot be explained: the game is not followed from there until the person says
+/// what was played.
+const MISMATCH_NOTICE: &str = "The pieces on the board do not match any legal move. Check that no piece is swapped (a knight where the bishop should be) or on the wrong square, then enter the moves that were played.";
+
+/// Shown while the squares cannot be learned because the board does not look like the position the game starts from (see
+/// `Tracker::start_off`): the pieces are not on their starting squares, or a hand stays on the board. The game is followed
+/// as soon as the board shows the position, or the person says which position it is.
+const START_NOTICE: &str = "The pieces on the board do not look like the start of the game (a piece has been moved, or a hand stays on the board). Put them on their starting squares, or set the position that is on the board.";
+
 /// How many cameras there can be: the main one, and a second one that is optional.
 pub const CAMERAS: usize = 2;
 /// A picture to look for the board in: the camera it came from, the picture, and when.
@@ -378,11 +389,21 @@ struct TrackerView {
     /// The views the tracker uses (the cameras, then the depth camera).
     views: Vec<bool>,
     depth_ignored: bool,
+    /// The board shows what no legal moves explain (see `Tracker::mismatch`).
+    mismatch: bool,
+    /// The squares are not learned because the board does not look like the position (see `Tracker::start_off`).
+    start_off: bool,
 }
 
 impl TrackerView {
     fn of(tracker: &Tracker) -> TrackerView {
-        TrackerView { status: tracker.status(), views: tracker.views_in_use(), depth_ignored: tracker.depth_ignored() }
+        TrackerView {
+            status: tracker.status(),
+            views: tracker.views_in_use(),
+            depth_ignored: tracker.depth_ignored(),
+            mismatch: tracker.mismatch(),
+            start_off: tracker.start_off(),
+        }
     }
 }
 
@@ -1080,6 +1101,39 @@ impl Engine {
         }
     }
 
+    /// The notices that come from what the tracker sees on the board: that the pieces do not match any legal move (see
+    /// `Tracker::mismatch`), or that they are not where the game starts, so that the squares cannot be learned yet (see
+    /// `Tracker::start_off`). Set while the tracker says so, taken away when it no longer does, and never over another
+    /// notice. True when it changed.
+    fn mismatch_notice(inner: &mut Inner) -> bool {
+        let wanted = if inner.mode != Mode::Playing {
+            None
+        } else if inner.tview.start_off {
+            Some(START_NOTICE)
+        } else if inner.tview.mismatch {
+            Some(MISMATCH_NOTICE)
+        } else {
+            None
+        };
+        let ours = |notice: &Option<String>| notice.as_deref().filter(|n| *n == MISMATCH_NOTICE || *n == START_NOTICE).map(str::to_string);
+        let shown = ours(&inner.notice);
+        match (wanted, shown) {
+            (Some(w), None) if inner.notice.is_none() => {
+                inner.notice = Some(w.to_string());
+                true
+            }
+            (Some(w), Some(s)) if s != w => {
+                inner.notice = Some(w.to_string());
+                true
+            }
+            (None, Some(_)) => {
+                inner.notice = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Handles one camera frame: stamps it, shows it, gives it to the recording and puts it in the inbox of the analysis
     /// thread, which decides what the tracker looks at (see the module `analysis`). Nothing here waits for the tracker.
     fn on_frame(&self, cam: usize, image: RgbImage, arrival: Arrival) {
@@ -1196,10 +1250,14 @@ impl Engine {
                         }
                         engine.inner.grab().job_after = Some(job.after());
                         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run(&engine, &mut analyzer)));
-                        {
+                        let notice_changed = {
                             let mut inner = engine.inner.grab();
                             inner.job_after = None;
                             inner.tview = TrackerView::of(&analyzer.tracker);
+                            Self::mismatch_notice(&mut inner)
+                        };
+                        if notice_changed {
+                            engine.hub.notify();
                         }
                         if outcome.is_err() {
                             eprintln!("analysis: a command could not be carried out (internal error); going on");
@@ -1400,6 +1458,7 @@ impl Engine {
             }
         }
         inner.tview = TrackerView::of(&analyzer.tracker);
+        changed |= Self::mismatch_notice(inner);
         let status = analyzer.tracker.status();
         let now = Instant::now();
         if status != inner.last_status {

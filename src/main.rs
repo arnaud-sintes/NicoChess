@@ -75,6 +75,9 @@ OPTIONS:
     --replay-all             with --replay: feed the tracker every picture of a recording made with --record-all,
                              one after the other at the moment it was captured, instead of the pictures it was
                              given live (how the program will use the pictures later)
+    --replay-free            with --replay: a free run. The tracker is never put back on the position the live game
+                             was in (the usual replay does that at every move the live program found), so it
+                             lives with its own decisions to the end, as a changed program would on the same pictures
     --replay-thin            with --replay: skip the look at every picture that is the same as the one last looked
                              at, on a board the tracker is sure of that has been quiet for seconds (what --thin
                              always does live), to see whether that changes what it finds. A recording of a program
@@ -182,6 +185,7 @@ fn run() -> Result<()> {
     let replay: Option<PathBuf> = args.opt_value_from_str("--replay")?;
     let replay_verbose = args.contains("--replay-verbose");
     let replay_all = args.contains("--replay-all");
+    let replay_free = args.contains("--replay-free");
     let record_budget_mb: Option<usize> = args.opt_value_from_str("--record-budget")?;
     let ffmpeg_option: Option<PathBuf> = args.opt_value_from_str("--ffmpeg")?;
     let no_video = args.contains("--no-video");
@@ -201,10 +205,10 @@ fn run() -> Result<()> {
     }
     if let Some(path) = replay {
         let feed = if replay_all { replay::Feed::EveryPicture } else { replay::Feed::AsLive };
-        return replay::run(&path, &overrides, replay_verbose, feed);
+        return replay::run(&path, &overrides, replay_verbose, feed, replay_free);
     }
-    if replay_verbose || replay_all || overrides.thin {
-        bail!("--replay-verbose, --replay-all and --replay-thin go with --replay");
+    if replay_verbose || replay_all || replay_free || overrides.thin {
+        bail!("--replay-verbose, --replay-all, --replay-free and --replay-thin go with --replay");
     }
     if record_budget_mb.is_some() && !record_all {
         bail!("--record-budget goes with --record-all");

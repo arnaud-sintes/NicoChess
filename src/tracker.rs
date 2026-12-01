@@ -124,6 +124,37 @@ const PLY_PENALTY: f32 = 1.5;
 /// What each move beyond the first costs on top: a second move can always soak up a misfit somewhere else on
 /// the board, so it must explain a lot to be believed.
 const EXTRA_PLY_PENALTY: f32 = 6.0;
+/// What a move costs that changes nothing on the board its explanation ends in (see `invisible_ply`), in nats: more than
+/// any picture misfit that a real move leaves, so that an explanation is never made of moves the picture does not show.
+/// On the recordings of 2026-11-30 the tracker took `e2e3 b8c6 f1e2 c6b8` (a black knight out and back, so that white could
+/// move twice) for one move of a piece that had been put on the board swapped with another, and was then a turn off for
+/// the rest of the game.
+const INVISIBLE_PLY_PENALTY: f32 = 60.0;
+/// How much more a square must cost for what an explanation says it holds than for what it held, for the picture to be
+/// counted as saying that the square did not change (see `unseen_ply`). A real move leaves a square at a cost that is lower
+/// or only a little higher, even where a white piece on a light square hardly shows; a square that shows the opposite of the
+/// explanation by this much is plain.
+const UNSEEN_NLL: f32 = 20.0;
+/// How much more a square must look like another content than like the one the position says it has (see
+/// `Models::doubts_about`), in nats, for the board not to be taken as showing the position when the squares are learned.
+/// On the learning picture of each of the ten recordings of 2026-11-30 (colour camera) no square of a board at the start
+/// came above 20, and those with a hand resting over the board or pieces already moved had a square above 30.
+const START_DOUBT: f32 = 25.0;
+/// How long, in seconds, the squares wait to be learned for a board that looks like the position (see `START_DOUBT`), when
+/// only a few squares do not (a hand). Long enough for the hand to go (13-30-13 of 2026-11-30: a clean board after six
+/// seconds), short because a hand may stay on the board until the first move (13-21-37: the first move came about eight
+/// seconds in; 13-28-31: sixteen). Chosen between those, from three recordings only: a hand that stays and a first move
+/// that comes soon are not both handled, whatever the value.
+const START_WAIT: f32 = 7.0;
+/// The most squares that may not look like the position for it to be a hand, not pieces that are not at the start (the
+/// ones of 2026-11-30 had one to four squares, and 13-27-51, five moves into the game, twenty).
+const START_FEW: usize = 6;
+/// How long, in seconds, the squares wait for a board that is plainly not at the position, before they are learned from
+/// it as it is (so that a game is never kept from being followed for good by a check that is wrong).
+const START_GIVE_UP: f32 = 120.0;
+/// How long the tracker is unsure over a board that stays still, with the long search having found nothing, before it
+/// says that the pieces do not match any legal move (a swapped piece, a piece put on the wrong square).
+const MISMATCH_AFTER: f32 = 6.0;
 /// How much the change since the last confirmed picture counts against the squares of the likelihood.
 const CHANGE_WEIGHT: f32 = 1.0;
 /// What it costs when the explanation says a square changed and it looks just like before (at most).
@@ -159,9 +190,16 @@ const MAX_COVERED: usize = 20;
 /// may have gone: more moves than the three that are always tried (the players were faster than the tracker, or it
 /// missed some). Without it, a tracker that is more than three moves behind can never explain the board again.
 const DEEP_AFTER: f32 = 0.5;
-/// The most moves looked for, and how many explanations are kept at each step of the search.
-const DEEP_PLIES: u8 = 8;
+/// The most moves looked for, and how many explanations are kept at each step of the search. A blitz game can play ten
+/// moves between two still pictures (a hand over the board for ten seconds): on the recordings of 2026-11-30 the board
+/// was nine moves beyond the tracker's position when it first stood still, which eight moves cannot reach and sixteen can.
+/// The search stops at the first number of moves that explains the picture (see `try_deeper`), so a short way is not
+/// searched for longer than it needs. A width of 200 gave the same results on those recordings and made the whole test
+/// suite seven times slower (and its timing tests fail); 80 is what was always used.
+const DEEP_PLIES: u8 = 16;
 const DEEP_WIDTH: usize = 80;
+/// The longest search is not made more often than this, in seconds.
+const DEEP_EVERY: f32 = 1.0;
 /// A square whose picture misfits what the position says it holds by more than this is not learned from by an ordinary
 /// confirmed move (a hand that rests on a piece, and looks somewhat like the other colour, would otherwise become the
 /// look of that piece). When the models are known to be behind (a drifting light, see `ADAPT_FACTOR`) they learn all
@@ -475,6 +513,19 @@ pub struct Tracker {
     /// When the tracker became unsure (valid while `unsure`), and the picture it last looked for a longer way for.
     unsure_since: Option<Instant>,
     deep_tried: Option<Grid>,
+    /// When the long search was last made.
+    deep_last: Option<Instant>,
+    /// When the board first did not look like the position the squares are to be learned from.
+    start_doubt_since: Option<Instant>,
+    /// The picture of each camera that looked most like that position while the squares waited to be learned, and how
+    /// far its worst square was from it.
+    start_best: Option<(f32, Vec<ViewFeatures>)>,
+    /// The pieces are plainly not on the squares of the position the squares are to be learned from (see [`START_FEW`]), so
+    /// nothing is learned and the person is told: until the board looks right, or (long after) it is learned as it is.
+    start_off: bool,
+    /// The tracker has been unsure for a good while over a board that stays still, and even the long search finds no way
+    /// the game can have gone on that the picture shows (see [`MISMATCH_AFTER`] and `mismatch`).
+    mismatch: bool,
     /// The picture that `adopt_again` last looked at.
     adopt_tried: Option<Grid>,
     /// The empty squares that the last position decided was explained by a piece leaning over them.
@@ -524,6 +575,9 @@ struct Evidence {
     /// Squares whose misfit is allowed (see `Tracker::allow`): the content, and how much.
     allow: Vec<Option<(usize, f32)>>,
 }
+
+/// What one view (a camera, or the depth camera) showed of the squares: the number of the view, and the squares.
+type ViewFeatures = (usize, Vec<Features>);
 
 /// One camera's picture of the still board, with what is known about its squares.
 struct Look<'a> {
@@ -866,6 +920,37 @@ fn grid_key(grid: &Grid) -> u64 {
     hash
 }
 
+/// Whether a move changes nothing on the board the explanation it belongs to ends in: its two squares hold what they
+/// held at the confirmed position (`base`). A knight that goes out and comes back is such a pair of moves. Only the
+/// colours of the squares are known, so this is all that can be said of a move: "it is not in the picture".
+fn invisible_ply(mv: &Move, base: &Grid, end: &Grid) -> bool {
+    let Some(from) = mv.from() else { return false };
+    let (from, to) = (usize::from(from), usize::from(mv.to()));
+    base[from] == end[from] && base[to] == end[to]
+}
+
+/// Whether the picture says, on both squares of a move, that the square did not change: for each, it would cost more than
+/// `UNSEEN_NLL` for it to hold what the explanation says rather than what it held. A pawn push on a side of the board where
+/// nothing moved is such a move (the tracker took `g2g3 g7g5 f1g2` for one move of a swapped piece: g7 was plainly still black
+/// and g5 plainly empty). Not for a move that leaves its squares as they were: that one is `invisible_ply`.
+fn contradicted_ply(mv: &Move, base: &Grid, end: &Grid, evidence: &Evidence) -> bool {
+    let Some(from) = mv.from() else { return false };
+    let contradicted = |square: usize| {
+        let (before, after) = (base[square], end[square]);
+        before != after && evidence.costs[square][after.index()] - evidence.costs[square][before.index()] > UNSEEN_NLL
+    };
+    contradicted(usize::from(from)) && contradicted(usize::from(mv.to()))
+}
+
+/// Whether a new explanation of `depth` moves takes the place of one that gives the same colours (see `Pool::expand_with`).
+/// Never when it is longer: its ancestors can include the very explanation it would replace (a knight out and back gives
+/// the board it started from), which would make that explanation its own ancestor, so that reading its moves never ends
+/// (and fills the memory). With this rule every explanation has fewer moves than the ones that extend it. Among the
+/// others the cheaper one wins, and a queen wins over another promotion at the same price (they look alike).
+fn takes_the_place_of(existing: &Hypothesis, depth: u8, score: f32, queen_over_other: bool) -> bool {
+    depth <= existing.plies && (score < existing.score - 1e-3 || (existing.plies == depth && queen_over_other))
+}
+
 /// One way the game may have gone on since the last confirmed position.
 struct Hypothesis {
     /// The explanation this one extends (one move fewer), and the move that extends it.
@@ -884,6 +969,8 @@ struct Pool {
     hyps: Vec<Hypothesis>,
     positions: Vec<Option<Chess>>,
     seen: HashMap<u64, usize>,
+    /// The board at the confirmed position, which every explanation starts from.
+    base: Grid,
 }
 
 impl Pool {
@@ -896,6 +983,7 @@ impl Pool {
             hyps: vec![Hypothesis { parent: None, mv: None, plies: 0, excess, worst, score: nll }],
             positions: vec![Some(position.clone())],
             seen,
+            base: grid,
         }
     }
 
@@ -916,20 +1004,29 @@ impl Pool {
         }
         for parent in parents {
             let Some(position) = self.positions[parent].clone() else { continue };
+            let earlier = self.moves(parent);
             for mv in position.legal_moves() {
                 let mut child = position.clone();
                 child.play_unchecked(mv);
                 let grid = expected_grid(&child);
                 let key = grid_key(&grid);
                 let (nll, excess, worst) = evidence.fit(&grid);
-                let score = nll + PLY_PENALTY * f32::from(depth) + EXTRA_PLY_PENALTY * f32::from(depth - 1);
+                // A move that is not in the picture (the knight out and back that hands the turn over, so that the other
+                // side can move twice) costs a lot: the colours alone cannot tell it from nothing, and nothing is what
+                // the picture shows. Counted on the board the explanation ends in, so a move that comes back counts
+                // both times.
+                let invisible = earlier.iter().chain(std::iter::once(&mv)).filter(|m| invisible_ply(m, &self.base, &grid)).count();
+                let score = nll
+                    + PLY_PENALTY * f32::from(depth)
+                    + EXTRA_PLY_PENALTY * f32::from(depth - 1)
+                    + INVISIBLE_PLY_PENALTY * invisible as f32;
                 let hypothesis = Hypothesis { parent: Some(parent), mv: Some(mv), plies: depth, excess, worst, score };
                 match self.seen.get(&key) {
                     Some(&i) => {
                         // Promotions to different pieces look the same: keep the queen. Else the shorter way wins.
                         let existing = &self.hyps[i];
                         let queen = mv.promotion() == Some(Role::Queen) && existing.mv.is_some_and(|m| m.promotion() != Some(Role::Queen));
-                        if score < existing.score - 1e-3 || (existing.plies == depth && queen) {
+                        if takes_the_place_of(existing, depth, score, queen) {
                             self.hyps[i] = hypothesis;
                             self.positions[i] = keep.then_some(child);
                         }
@@ -1008,6 +1105,11 @@ impl Tracker {
             covered: vec![false; 64],
             unsure_since: None,
             deep_tried: None,
+            deep_last: None,
+            start_doubt_since: None,
+            start_best: None,
+            start_off: false,
+            mismatch: false,
             adopt_tried: None,
             leaned: vec![false; 64],
             allow: vec![None; 64],
@@ -1040,6 +1142,19 @@ impl Tracker {
     /// The height picture was left out of the last judgement because it contradicted the colour cameras.
     pub fn depth_ignored(&self) -> bool {
         self.depth_ignored
+    }
+
+    /// The pieces are plainly not on the squares of the position the game is to start from (see [`START_FEW`]): a piece has
+    /// been moved. Nothing is learned until the board looks right, and the person is told.
+    pub fn start_off(&self) -> bool {
+        self.start_off
+    }
+
+    /// The board has shown something for a good while that no legal moves explain, not even a long run of them (see
+    /// [`MISMATCH_AFTER`]): the usual cause is a piece that is not what the game says it is (a knight put where the
+    /// bishop should be: only the colours of the squares are seen, so a swap cannot be seen), or one put on another square.
+    pub fn mismatch(&self) -> bool {
+        self.mismatch
     }
 
     /// Says that a view is the height picture of a depth camera: it only helps (see `View::advisory`).
@@ -1182,6 +1297,7 @@ impl Tracker {
         self.position = position;
         self.last_eval = None;
         self.unsure = false;
+        self.mismatch = false;
         self.held = false;
         self.resync_pending = true;
         self.allow = vec![None; 64];
@@ -1200,9 +1316,13 @@ impl Tracker {
             view.gate.reset();
         }
         self.learn_pending = true;
+        self.start_doubt_since = None;
+        self.start_best = None;
+        self.start_off = false;
         self.resync_pending = false;
         self.last_eval = None;
         self.unsure = false;
+        self.mismatch = false;
         self.held = false;
         self.still = false;
         self.allow = vec![None; 64];
@@ -1239,10 +1359,53 @@ impl Tracker {
             let waiting: Vec<usize> = (0..self.views.len()).filter(|&i| self.views[i].counts() && !self.views[i].advisory).collect();
             if !waiting.is_empty() && waiting.iter().all(|&i| self.views[i].gate.ready().is_some()) {
                 let labels = expected_grid(&self.position);
+                // The squares are learned from what the position says they hold, so the board should show it. A hand resting
+                // on the board, or a piece that is not where the position says (the players did not wait for the program, or
+                // a move was made while it started), would teach a square the look of something else: for the rest of the
+                // game that square, and every move over it, would be misread. So it waits for a picture where no square looks
+                // far more like another content than like its own (a hand that leaves in a moment, a piece put back).
+                //  - A few squares (a hand): not for long, because a hand can stay on the board until the first move, and a
+                //    game must be followed from its first move; after `START_WAIT` the board is learned as it is.
+                //  - Many squares: the pieces are plainly not on their starting squares. Nothing that is learned from that
+                //    can be right, and the person is told at once (see `start_off`); it waits for a board that looks right,
+                //    for `START_GIVE_UP` at most.
+                let mut doubts = [f32::MIN; 64];
+                let mut averages: Vec<ViewFeatures> = Vec::new();
+                for &i in &waiting {
+                    let learned = self.views[i].gate.average();
+                    for (square, margin) in Models::doubts_about(&learned, &labels).into_iter().enumerate() {
+                        doubts[square] = doubts[square].max(margin);
+                    }
+                    averages.push((i, learned));
+                }
+                let flagged = doubts.iter().filter(|&&margin| margin > START_DOUBT).count();
+                // What is learned from, when the wait ends: the picture that looked most like the position of all that were
+                // seen while waiting (the one before the hand came down on the pieces, or before the first move), not the
+                // one that happens to be there when the time is up. The moves played since are then found as moves.
+                let worst = doubts.iter().copied().fold(f32::MIN, f32::max);
+                if self.start_best.as_ref().is_none_or(|(best, _)| worst <= *best) {
+                    self.start_best = Some((worst, averages));
+                }
+                if flagged > 0 {
+                    let since = *self.start_doubt_since.get_or_insert(now);
+                    let waited = now.saturating_duration_since(since).as_secs_f32();
+                    let many = flagged > START_FEW;
+                    self.start_off = many;
+                    if waited < if many { START_GIVE_UP } else { START_WAIT } {
+                        return Detection::Nothing;
+                    }
+                } else {
+                    self.start_off = false;
+                }
+                self.start_doubt_since = None;
+                let best = self.start_best.take().map(|(_, features)| features).unwrap_or_default();
                 let mut learned_any = false;
                 let learners: Vec<usize> = (0..self.views.len()).filter(|&i| self.views[i].counts() && self.views[i].has_seen()).collect();
                 for i in learners {
-                    let learned = self.views[i].gate.average();
+                    let learned = match best.iter().find(|(view, _)| *view == i) {
+                        Some((_, features)) => features.clone(),
+                        None => self.views[i].gate.average(),
+                    };
                     if let Ok(models) = Models::learn(&learned, &labels) {
                         let view = &mut self.views[i];
                         view.models = Some(models);
@@ -1371,6 +1534,19 @@ impl Tracker {
             self.last_eval = Some(grid);
             self.evaluate(&evidence, &seen, since, now, grid)
         };
+        // Unsure for a good while over a board that does not change, and the long search was tried on this very picture
+        // and found nothing: no way the game can have gone on is what the board shows (a swapped piece moved, a piece put
+        // on the wrong square). The tracker keeps looking, and the engine tells the person (see `mismatch`).
+        self.mismatch = self.unsure
+            && !self.held
+            && !self.undone
+            && self.last_eval.is_some()
+            && self.deep_tried == self.last_eval
+            && self.unsure_since.is_some_and(|t| now.saturating_duration_since(t).as_secs_f32() >= MISMATCH_AFTER);
+        // The pieces were found to be where the game goes on from: no reason any more to say that they are not at the start.
+        if matches!(detection, Detection::Move { .. }) {
+            self.start_off = false;
+        }
         // The position is confirmed: a camera that came late, with nothing learned, learns it now.
         if !self.unsure && !matches!(detection, Detection::Unsure { .. }) {
             self.learn_late_views();
@@ -1461,21 +1637,49 @@ impl Tracker {
         })
     }
 
+    /// Whether the explanation `index` changes a square that a hand covers (see [`COVERED`]): the moves it makes would
+    /// have to be seen on a square that the hand hides.
+    fn changes_covered(&self, pool: &Pool, index: usize) -> bool {
+        if !self.covered.iter().any(|&c| c) {
+            return false;
+        }
+        let mut position = self.position.clone();
+        for mv in pool.moves(index) {
+            position.play_unchecked(mv);
+        }
+        let (before, after) = (expected_grid(&self.position), expected_grid(&position));
+        (0..64).any(|square| before[square] != after[square] && self.covered[square])
+    }
+
     /// When the tracker has been unsure for `DEEP_AFTER` and has not looked at this picture yet: looks for four to
     /// `DEEP_PLIES` moves that explain it, and takes them when they are much clearer than every other explanation
     /// (more clearly the more moves there are), with a note of doubt, so that the person is told. A beam search: only
     /// the likeliest explanations at each step are played on.
     fn try_deeper(&mut self, grid: Grid, evidence: &Evidence, seen: &Seen, since: Instant, now: Instant) -> Option<Detection> {
         let waited = self.unsure_since.is_some_and(|t| now.saturating_duration_since(t).as_secs_f32() >= DEEP_AFTER);
-        if !self.unsure || self.held || self.undone || !waited || self.deep_tried == Some(grid) {
+        // Not more than once in `DEEP_EVERY`, whatever the pictures do: a long search costs far more than a picture takes.
+        let rested = self.deep_last.is_none_or(|t| now.saturating_duration_since(t).as_secs_f32() >= DEEP_EVERY);
+        if !self.unsure || self.held || self.undone || !waited || !rested || self.deep_tried == Some(grid) {
             return None;
         }
         self.deep_tried = Some(grid);
+        self.deep_last = Some(now);
         let mut pool = Pool::new(&self.position, evidence);
+        let clear = SIMPLE_FRACTION * self.cfg.max_excess;
+        let mut deepest = DEEP_PLIES;
         for depth in 1..=DEEP_PLIES {
             pool.expand_with(depth, evidence, DEEP_WIDTH, depth < DEEP_PLIES);
+            // Stop at the first number of moves that explains the picture: the likeliest explanation so far has this many
+            // moves and leaves little unexplained. (More moves would only add ways to look alike.)
+            if depth >= 4 {
+                let (best, _) = pool.best_within(depth);
+                if pool.hyps[best].plies == depth && pool.hyps[best].excess <= clear {
+                    deepest = depth;
+                    break;
+                }
+            }
         }
-        let (best, runner_up) = pool.best_within(DEEP_PLIES);
+        let (best, runner_up) = pool.best_within(deepest);
         let plies = pool.hyps[best].plies;
         // Fewer moves were judged already (and found unclear).
         if plies < 4 || pool.hyps[best].excess > SIMPLE_FRACTION * self.cfg.max_excess {
@@ -1636,6 +1840,13 @@ impl Tracker {
         if self.resync_pending || pool.hyps[index].plies == 0 || !(lead >= soft_needed && soft_needed < f32::INFINITY) {
             return None;
         }
+        // A hand is over a square this explanation changes: the piece it carries is not down yet, and the squares under
+        // the hand say nothing, so nothing can refute an explanation that puts the piece there (on the way from a8 to d8
+        // the rook "lands" on c8 under the hand, and the move a8c8 leads by the soft margin because no picture of c8
+        // contradicts it). An explanation that is clear (`accept`) is not held back, only one taken on a thin lead.
+        if self.changes_covered(pool, index) {
+            return None;
+        }
         // Written out before `accept` moves the position on.
         let chance = pool.chances(&[index])[0];
         let alternatives = self.likeliest(pool, 3, Some(index), pool.hyps[index].score);
@@ -1690,14 +1901,31 @@ impl Tracker {
 
         // A misfit spread thinly over many squares (no square far off) is the models being out of date, not a
         // hand or a knocked piece: it is allowed to be larger when the move wins clearly.
+        // Not while a hand covers a square: the squares under a hand are left out of the misfit, and a hand also makes the
+        // squares around it look odd, so a large misfit that "only" the models being out of date would explain is just
+        // as likely a piece in the hand (a black queen "moved" to b6 when the knight was being carried from c6 to a5).
         let diffuse = best.excess > self.cfg.max_excess
             && best.excess <= ADAPT_FACTOR * self.cfg.max_excess
             && gap >= DIFFUSE_GAP * self.cfg.margin
-            && !adopt;
+            && !adopt
+            && !self.covered.iter().any(|&c| c);
         if (best.excess > self.cfg.max_excess && !diffuse && !adopt) || best.worst > limit {
             return None;
         }
         let moves = pool.moves(index);
+        // A move of the explanation that the picture plainly denies on both its squares is not taken, however clear the lead
+        // (the other explanations may be no better, and the moves that were really played then show on a later picture).
+        let end = {
+            let mut position = self.position.clone();
+            for mv in &moves {
+                position.play_unchecked(*mv);
+            }
+            expected_grid(&position)
+        };
+        let base = expected_grid(&self.position);
+        if moves.iter().any(|mv| contradicted_ply(mv, &base, &end, evidence)) {
+            return None;
+        }
         for mv in &moves {
             self.position.play_unchecked(*mv);
         }
@@ -1865,6 +2093,27 @@ mod tests {
                 self.now += Duration::from_millis(333);
                 let mut frame = synthetic::frame_from_grid(grid);
                 synthetic::degrade(&mut frame, -15, 10, self.frames);
+                match self.tracker.feed(&frame, self.now) {
+                    Detection::Nothing => {}
+                    other => out.push(other),
+                }
+            }
+            out
+        }
+    }
+
+    impl Rig {
+        /// As `show`, with a hand over each of the squares `covered` (square numbers: a1 is 0, h1 is 7, a2 is 8).
+        fn show_covered(&mut self, grid: &PieceGrid, times: usize, covered: &[usize]) -> Vec<Detection> {
+            let mut out = Vec::new();
+            for _ in 0..times {
+                self.frames += 1;
+                self.now += Duration::from_millis(333);
+                let mut frame = synthetic::frame_from_grid(grid);
+                synthetic::degrade(&mut frame, -15, 10, self.frames);
+                for &square in covered {
+                    synthetic::occlude(&mut frame, &synthetic::corners(), square, 0.6);
+                }
                 match self.tracker.feed(&frame, self.now) {
                     Detection::Nothing => {}
                     other => out.push(other),
@@ -2118,6 +2367,132 @@ mod tests {
         assert!(doubt.certainty + doubt.alternatives.iter().map(|c| c.chance).sum::<f32>() <= 1.0001, "chances share one whole");
         assert!(rig.tracker.take_doubt().is_none(), "it is taken once");
         assert_eq!(rig.tracker.status(), Status::Watching);
+    }
+
+    #[test]
+    fn a_hand_that_leaves_in_a_moment_is_waited_for_before_the_squares_are_learned() {
+        // A hand rests over the board when the tracker is to learn the start (the players did not wait for it). Learning
+        // from that picture would teach those squares the look of a hand, so the tracker waits for the hand to go, and
+        // learns from the board as it is then, without telling anyone.
+        let hand = [20, 28, 29, 21];
+        let mut rig = Rig::new(Chess::default());
+        assert!(rig.show_covered(&synthetic::start_grid(), 5, &hand).is_empty());
+        assert_eq!(rig.tracker.status(), Status::Learning, "nothing is learned from a board with a hand on it");
+        assert!(rig.show(&synthetic::start_grid(), 6).is_empty());
+        assert_eq!(rig.tracker.status(), Status::Watching, "learned as soon as the board shows the start");
+        assert!(!rig.tracker.start_off(), "nothing to tell the person");
+    }
+
+    #[test]
+    fn a_hand_that_stays_does_not_keep_the_squares_from_being_learned_for_long() {
+        // A hand may stay on the board until the first move: the game must be followed from its first move all the same.
+        // After a few seconds the board is learned as it is (as it always was), without alarming anyone.
+        let hand = [20, 28, 29, 21];
+        let mut rig = Rig::new(Chess::default());
+        rig.show_covered(&synthetic::start_grid(), 20, &hand);
+        assert_eq!(rig.tracker.status(), Status::Learning, "not at once");
+        rig.show_covered(&synthetic::start_grid(), 20, &hand);
+        assert_ne!(rig.tracker.status(), Status::Learning, "learned in the end, with the hand on the board");
+        assert!(!rig.tracker.start_off(), "a hand is no reason to tell the person");
+    }
+
+    #[test]
+    fn pieces_that_are_plainly_not_at_the_start_are_told_to_the_person_and_not_learned_from() {
+        // Many squares do not look like the start (pieces already moved, or hands all over): nothing that is learned from
+        // that picture can be right. The person is told at once, and it is learned when the board looks right.
+        let hand: Vec<usize> = (8..24).collect();
+        let mut rig = Rig::new(Chess::default());
+        rig.show_covered(&synthetic::start_grid(), 60, &hand);
+        assert_eq!(rig.tracker.status(), Status::Learning, "not learned, a minute later");
+        assert!(rig.tracker.start_off(), "and the person is told");
+        rig.show(&synthetic::start_grid(), 6);
+        assert_eq!(rig.tracker.status(), Status::Watching, "learned as soon as the board shows the start");
+        assert!(!rig.tracker.start_off(), "and the notice goes");
+    }
+
+    fn hypothesis_of(plies: u8, score: f32) -> Hypothesis {
+        Hypothesis { parent: None, mv: None, plies, excess: 0.0, worst: 0.0, score }
+    }
+
+    #[test]
+    fn a_longer_explanation_never_takes_the_place_of_a_shorter_one_that_looks_the_same() {
+        // A longer way to the same colours (a knight out and back gives the board it started from) used to replace a
+        // shorter one even when its own ancestors included it, and reading the moves of that explanation then never ended
+        // and filled the memory (a replay of a whole game with a wide search). So however much cheaper it is, it must not.
+        let shorter = hypothesis_of(2, 150.0);
+        assert!(!takes_the_place_of(&shorter, 3, 20.0, false), "longer and cheaper: no");
+        assert!(!takes_the_place_of(&shorter, 4, 20.0, true), "longer and cheaper, even a queen: no");
+        assert!(takes_the_place_of(&shorter, 2, 100.0, false), "as long and cheaper: yes");
+        assert!(!takes_the_place_of(&hypothesis_of(3, 80.0), 2, 90.0, false), "shorter but dearer: no");
+        assert!(takes_the_place_of(&hypothesis_of(3, 80.0), 2, 70.0, false), "shorter and cheaper: yes");
+        assert!(takes_the_place_of(&hypothesis_of(2, 80.0), 2, 80.0, true), "as long, the same price, but a queen: yes");
+        assert!(!takes_the_place_of(&hypothesis_of(2, 80.0), 2, 80.0, false), "as long, the same price, no queen: no");
+    }
+
+    #[test]
+    fn a_move_that_leads_by_the_soft_margin_only_waits_while_a_hand_covers_a_square_it_changes() {
+        // The pawn is on e4 under a hand: the squares under a hand say nothing, so nothing contradicts a move on a thin
+        // lead (a rook carried along a rank "lands" on every square under the hand). It is taken when the hand has gone.
+        let steps = synthetic::game_steps(&["e4"]);
+        let e4 = 3 * 8 + 4;
+        let mut rig = Rig::with_config(Chess::default(), unclear_config(0.5));
+        assert!(rig.show(&synthetic::start_grid(), 7).is_empty());
+        let under_the_hand = rig.show_covered(&steps[0].after, 6, &[e4]);
+        assert!(under_the_hand.is_empty(), "nothing is taken while the hand covers e4: {under_the_hand:?}");
+        assert_eq!(rig.tracker.position().turn(), shakmaty::Color::White, "the position did not change");
+        let detections = rig.show(&steps[0].after, 4);
+        match detections.as_slice() {
+            [Detection::Move { mv, .. }] => assert_eq!(uci_of(*mv), "e2e4"),
+            other => panic!("expected the move once the hand has gone, got {other:?}"),
+        }
+        assert!(rig.tracker.take_doubt().is_some(), "it still leads by the soft margin only, so it comes with a doubt");
+    }
+
+    #[test]
+    fn a_move_that_only_a_swapped_piece_can_have_made_is_not_explained_by_moves_nobody_saw_and_the_person_is_told() {
+        // The set was put up with the knight and the bishop swapped on c8 and b8: the piece on c8 is a knight, and after 1.e4
+        // it goes to d6. Only the colours of the squares are seen: c8 is empty, d6 is black, and the pawn is still on d7. No
+        // single move does that from the game's position (the game thinks there is a bishop on c8), and the pair d7d6, c8d7
+        // would do it but lets Black move twice: White has to move in between, and only a move out and back (a knight out
+        // and back, say) is invisible. That is not an explanation, it is a way to hand the turn over.
+        let steps = synthetic::game_steps(&["e4"]);
+        let mut grid = steps[0].after;
+        grid[7 * 8 + 2] = None;
+        grid[5 * 8 + 3] = Some(shakmaty::Color::Black);
+        let mut rig = Rig::new(Chess::default());
+        assert!(rig.show(&synthetic::start_grid(), 7).is_empty());
+        assert!(matches!(rig.show(&steps[0].after, 4).as_slice(), [Detection::Move { .. }]), "1.e4 is followed");
+        let detections = rig.show(&grid, 40);
+        assert!(detections.iter().all(|d| matches!(d, Detection::Unsure { .. })), "no move was to be taken: {detections:?}");
+        assert_eq!(rig.tracker.status(), Status::Unsure);
+        assert_eq!(
+            crate::game::fen_of(rig.tracker.position()),
+            crate::game::fen_of(&positions_after(&["e4"])[1]),
+            "the game was not moved on"
+        );
+        assert!(rig.tracker.mismatch(), "after a good while the person is told that the pieces match no legal move");
+    }
+
+    #[test]
+    fn nine_moves_played_between_two_pictures_are_found_by_the_long_search() {
+        // Both players move for ten seconds with a hand over the board: the first picture that is still shows nine moves
+        // more than the tracker knows. Eight moves were the most it looked for.
+        let steps = synthetic::game_steps(&OPERA_GAME);
+        let mut rig = Rig::new(Chess::default());
+        assert!(rig.show(&synthetic::start_grid(), 7).is_empty());
+        let detections = rig.show(&steps[8].after, 40);
+        let found: usize = detections
+            .iter()
+            .map(|d| match d {
+                Detection::Sequence { moves, .. } => moves.len(),
+                Detection::Move { .. } => 1,
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(found, 9, "{detections:?}");
+        let expected = positions_after(&OPERA_GAME[..9]).pop().unwrap();
+        assert_eq!(crate::game::fen_of(rig.tracker.position()), crate::game::fen_of(&expected));
+        assert!(!rig.tracker.mismatch());
     }
 
     #[test]

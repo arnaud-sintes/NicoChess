@@ -186,7 +186,10 @@ replayed recording by recording. The tuning options replace the recorded ones, t
 (`--replay recordings\2026-11-16_11-30-05 --max-excess 80 --margin 9`); `--replay-verbose` also lists every change of
 status and every list of candidates. Open the picture files named in the report to see what the camera saw. A
 recording made with `--record-all` is replayed as the tracker saw it live (the pictures of each `look`, at the times of
-the looks), which is what compares with what happened; `--replay-all` feeds it every picture instead, one after the
+the looks), which is what compares with what happened; `--replay-free` (a free run) never puts the tracker back on the
+position of the live game, which the usual replay does at every move the live program found, so that the tracker lives with its own
+decisions to the end, as a changed program would on the same pictures: this is what a change of the tracker is judged by
+(`tools/groundtruth` `regress`, README.md there); `--replay-all` feeds it every picture instead, one after the
 other in the order they were captured, by the rule of the analysis thread (the tracker looks when `track_interval` has
 passed since the look before, counted on capture times, with the picture of each other camera that was captured nearest in time to the one
 that began the look, within a tolerance; a recording of format 5 or before has the newest picture that had come instead). In a recording of format 6 the `look`

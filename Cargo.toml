@@ -61,6 +61,10 @@ path = "tools/groundtruth/pipeline.rs"
 name = "tags"
 path = "tools/groundtruth/tags.rs"
 
+[[example]]
+name = "regress"
+path = "tools/groundtruth/regress.rs"
+
 # The tests play whole games on synthetic pictures, which takes minutes when nothing is optimised (and then times out on a
 # small CI machine). A little optimisation makes them several times faster; the programs that are shipped use `release`.
 [profile.test]
