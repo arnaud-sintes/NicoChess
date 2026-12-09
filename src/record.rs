@@ -21,7 +21,8 @@
 //!   is kept its number `seq` among the pictures of that camera, and `captured`, the moment the camera made it),
 //!   `look` (every picture kept: the pictures the tracker was given together, `[{cam, seq}]`, with the status after),
 //!   `video` (the first time a camera's video is used: its file and the size of its pictures), `video_lost` (its encoder
-//!   failed), `backlog` (the disk or the encoder is behind: half of the memory budget is taken), `gap` (pictures that
+//!   failed), `backlog` (the disk or the encoder is behind: half of the memory budget is taken; with the pictures each encoder
+//!   has written and how long one took), `thin` (the recorder keeps one picture in `stride` while it is behind), `gap` (pictures that
 //!   could not be kept because the budget was full: the camera, how many, the numbers and the times), `detect` (moves
 //!   found, and the position after), `unsure` (the candidates offered), `manual`, `undo`, `promotion`, `relearn`,
 //!   `calibration`, `end`, and `closed` last. Positions are FEN strings.
@@ -93,6 +94,12 @@ pub struct LookMade {
 pub const DEFAULT_BUDGET: usize = 2 << 30;
 /// How often the console and the recording are told that the encoder or the disk is behind.
 const WARN_EVERY: Duration = Duration::from_secs(5);
+/// While the encoder or the disk is behind (half of the budget taken) the recorder keeps one picture of each view in
+/// `stride` and leaves the others out on purpose, so that the recording is thin but complete instead of full of holes
+/// once the budget is used up. The stride doubles every `THIN_CHECK` while half of the budget or more is taken, up to
+/// `MAX_STRIDE`, and halves while less than a quarter is.
+const THIN_CHECK: Duration = Duration::from_secs(2);
+const MAX_STRIDE: u64 = 16;
 /// Quality of the saved pictures: the camera's own pictures are already JPEG, so a high quality adds little noise.
 const JPEG_QUALITY: u8 = 92;
 
@@ -114,11 +121,22 @@ pub struct RecordOptions {
     /// Every picture each camera gives is kept the moment it is captured (`--record-all`), not only those the detection
     /// looks at; see the module documentation. The engine calls [`Recorder::source`] and [`Recorder::look`] for it.
     pub every_picture: bool,
+    /// While the encoder or the disk is behind, keep one picture in `stride` instead of filling the budget and then losing
+    /// pictures at random (see `THIN_CHECK`). On with `--record-all`.
+    pub thin_when_behind: bool,
 }
 
 impl RecordOptions {
     pub fn new(dir: PathBuf, every: Duration) -> RecordOptions {
-        RecordOptions { dir, every, budget: DEFAULT_BUDGET, busy_every: Duration::from_millis(150), ffmpeg: None, every_picture: false }
+        RecordOptions {
+            dir,
+            every,
+            budget: DEFAULT_BUDGET,
+            busy_every: Duration::from_millis(150),
+            ffmpeg: None,
+            every_picture: false,
+            thin_when_behind: false,
+        }
     }
 
     /// The same, with the pictures going into video files through this `ffmpeg` (or JPEG files when it is `None`).
@@ -133,11 +151,25 @@ impl RecordOptions {
         self
     }
 
+    /// The same, never thinning: pictures are only left out when the budget is full (and told in `gap` lines).
+    pub fn without_thinning(mut self) -> RecordOptions {
+        self.thin_when_behind = false;
+        self
+    }
+
     /// Every picture each camera gives is kept, the moment it is captured, quiet or not (`--record-all`). At 25
     /// pictures a second from two cameras that is a lot to write: the pictures that wait for the encoder or the disk take
     /// memory up to the budget, and are only left out (and counted, and marked by a `gap` line) past it.
     pub fn keeping_all(dir: PathBuf) -> RecordOptions {
-        RecordOptions { dir, every: Duration::ZERO, budget: DEFAULT_BUDGET, busy_every: Duration::ZERO, ffmpeg: None, every_picture: true }
+        RecordOptions {
+            dir,
+            every: Duration::ZERO,
+            budget: DEFAULT_BUDGET,
+            busy_every: Duration::ZERO,
+            ffmpeg: None,
+            every_picture: true,
+            thin_when_behind: true,
+        }
     }
 
     /// True when no picture is left out on purpose.
@@ -265,6 +297,7 @@ pub struct Recorder {
     budget: Arc<Budget>,
     /// Every picture is kept as it is captured (see [`RecordOptions::every_picture`]).
     every_picture: bool,
+    thin_when_behind: bool,
     last_saved: Option<Instant>,
     /// How many times pictures were given to the tracker (and offered here): the pictures of one such time, from the
     /// two cameras, carry the same number, so that a replay gives them to the tracker together.
@@ -287,6 +320,14 @@ pub struct Recorder {
     seen: [Seen; VIEWS],
     /// When the console and the recording were last told that the budget is half taken.
     warned: Option<Instant>,
+    /// One picture of each view is kept in `stride` (1: all of them), and how many pictures of each view were left out on
+    /// purpose because of it (`thinned`; told in the `thin` lines and in the `closed` line, not as a `gap`).
+    stride: u64,
+    since_kept: [u64; VIEWS],
+    thinned: [u64; VIEWS],
+    stride_checked: Option<Instant>,
+    /// What each encoder had written, and how long that took, when the last `backlog` line was made.
+    last_progress: [(u64, u64); VIEWS],
     /// What `finalize` leaves for the last line: how many pictures each view gave and kept.
     source_summary: Arc<Mutex<Option<Value>>>,
     finalized: bool,
@@ -321,21 +362,31 @@ struct VideoTotals {
     lost: u64,
     /// What went wrong with an encoder, if anything did (a picture counted as written may still have been lost with it).
     failures: Vec<String>,
+    /// For each video: the pictures written, and how long writing them to `ffmpeg` took (see `Totals`).
+    encoders: Vec<Value>,
 }
 
 impl Videos {
     /// Ends every video and waits for the files to be complete.
     fn finish(&self) -> VideoTotals {
-        let streams: Vec<VideoWriter> = {
+        let streams: Vec<(usize, VideoWriter)> = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.finished = true;
-            state.streams.iter_mut().filter_map(Option::take).collect()
+            state.streams.iter_mut().enumerate().filter_map(|(view, stream)| Some((view, stream.take()?))).collect()
         };
-        let mut totals = VideoTotals { written: 0, lost: 0, failures: Vec::new() };
-        for stream in streams {
+        let mut totals = VideoTotals { written: 0, lost: 0, failures: Vec::new(), encoders: Vec::new() };
+        for (view, stream) in streams {
             let done = stream.finish();
             totals.written += done.written;
             totals.lost += done.lost;
+            let mean_ms = if done.written > 0 { done.write_us as f64 / done.written as f64 / 1000.0 } else { 0.0 };
+            totals.encoders.push(json!({
+                "cam": view,
+                "written": done.written,
+                "write_s": (done.write_us as f64 / 1e5).round() / 10.0,
+                "write_ms_mean": (mean_ms * 10.0).round() / 10.0,
+                "write_ms_max": (done.write_max_us as f64 / 100.0).round() / 10.0,
+            }));
             if let Some(reason) = done.failure {
                 eprintln!("record: a video ended badly ({reason}); the pictures after that point are lost or in JPEG files");
                 totals.failures.push(reason);
@@ -405,6 +456,7 @@ impl Recorder {
             every: options.every,
             budget,
             every_picture: options.every_picture,
+            thin_when_behind: options.thin_when_behind,
             last_saved: None,
             feeds: 0,
             queued,
@@ -419,6 +471,11 @@ impl Recorder {
             counts: [SourceCount::default(); VIEWS],
             seen: [Seen::default(), Seen::default(), Seen::default()],
             warned: None,
+            stride: 1,
+            since_kept: [0; VIEWS],
+            thinned: [0; VIEWS],
+            stride_checked: None,
+            last_progress: [(0, 0); VIEWS],
             source_summary,
             finalized: false,
         };
@@ -482,6 +539,15 @@ impl Recorder {
         self.seen[view].insert(picture.seq);
         self.counts[view].offered += 1;
         let t = self.seconds(picture.captured);
+        self.adjust_thinning(t, picture.captured);
+        if self.stride > 1 {
+            self.since_kept[view] += 1;
+            if self.since_kept[view] < self.stride {
+                self.thinned[view] += 1;
+                return;
+            }
+            self.since_kept[view] = 0;
+        }
         let bytes = cost_of(&picture.image);
         if !self.budget.reserve(bytes) {
             self.lose(view, picture.seq, t);
@@ -541,6 +607,69 @@ impl Recorder {
         self.send(Msg::Line(line.to_string()));
     }
 
+    /// How the recorder is doing, for the page: the memory the pictures that wait for the encoder or the disk take, the
+    /// limit, how many pictures were left out because it was full, the stride of the thinning and how many pictures it left out.
+    pub fn health(&self) -> Value {
+        json!({
+            "waiting_mb": self.budget.used() >> 20,
+            "limit_mb": self.budget.cap() >> 20,
+            "dropped": self.dropped(),
+            "stride": self.stride,
+            "thinned": self.thinned.iter().sum::<u64>(),
+        })
+    }
+
+    /// Changes the stride while the encoder or the disk is behind (see `THIN_CHECK`): the recording says each change.
+    fn adjust_thinning(&mut self, t: f64, at: Instant) {
+        if !self.thin_when_behind || self.stride_checked.is_some_and(|last| at.saturating_duration_since(last) < THIN_CHECK) {
+            return;
+        }
+        self.stride_checked = Some(at);
+        let (used, cap) = (self.budget.used(), self.budget.cap().max(1));
+        let before = self.stride;
+        if used.saturating_mul(2) >= cap {
+            self.stride = (self.stride * 2).min(MAX_STRIDE);
+        } else if used.saturating_mul(4) < cap && self.stride > 1 {
+            self.stride /= 2;
+        }
+        if self.stride == before {
+            return;
+        }
+        if before == 1 {
+            eprintln!(
+                "record: the encoder is behind: one picture in {} is kept until it catches up (the recording says which are left out; use a stronger PC or a smaller picture for a complete one)",
+                self.stride
+            );
+        } else if self.stride == 1 {
+            eprintln!("record: the encoder has caught up: every picture is kept again");
+        }
+        self.send(Msg::Line(
+            json!({"t": t, "type": "thin", "stride": self.stride, "waiting_mb": used >> 20, "limit_mb": cap >> 20}).to_string(),
+        ));
+    }
+
+    /// What the encoders have written and how long it took them since the last time this was asked: for each view that has a
+    /// video, the pictures written so far and the mean time one took to hand to `ffmpeg` (milliseconds, or null when none
+    /// were written since). A write waits until `ffmpeg` took the whole picture, so a long one means `ffmpeg` is not getting
+    /// the processor.
+    fn encoder_progress(&mut self) -> (Vec<u64>, Vec<Value>) {
+        let mut written = vec![0; VIEWS];
+        let mut mean_ms = vec![Value::Null; VIEWS];
+        let Some(videos) = &self.video else { return (written, mean_ms) };
+        let state = videos.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for view in 0..VIEWS {
+            let Some(stream) = state.streams[view].as_ref() else { continue };
+            let (count, us) = stream.progress();
+            let (last_count, last_us) = self.last_progress[view];
+            written[view] = count;
+            if count > last_count {
+                mean_ms[view] = json!(((us - last_us) as f64 / (count - last_count) as f64 / 100.0).round() / 10.0);
+            }
+            self.last_progress[view] = (count, us);
+        }
+        (written, mean_ms)
+    }
+
     /// A picture that could not be kept because the budget was full: it joins the stretch of pictures left out.
     fn lose(&mut self, view: usize, seq: u64, t: f64) {
         self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -584,7 +713,11 @@ impl Recorder {
         eprintln!(
             "record: the disk or the encoder is behind: {used} MB of pictures wait, the limit is {cap} MB; past it pictures are left out (the recording will say where)"
         );
-        self.send(Msg::Line(json!({"t": t, "type": "backlog", "waiting_mb": used, "limit_mb": cap}).to_string()));
+        let (encoded, write_ms) = self.encoder_progress();
+        self.send(Msg::Line(
+            json!({"t": t, "type": "backlog", "waiting_mb": used, "limit_mb": cap, "stride": self.stride, "encoded": encoded, "write_ms": write_ms})
+                .to_string(),
+        ));
     }
 
     /// Gives a picture whose room in the budget is taken to the video of its camera or to a JPEG file; `extra` holds the
@@ -740,7 +873,7 @@ impl Recorder {
         if self.every_picture {
             let offered: Vec<u64> = self.counts.iter().map(|c| c.offered).collect();
             let kept: Vec<u64> = self.counts.iter().map(|c| c.kept).collect();
-            let summary = json!({"offered": offered, "kept": kept, "gap_lines": self.gap_lines, "peak_mb": self.budget.peak() >> 20});
+            let summary = json!({"offered": offered, "kept": kept, "thinned": self.thinned, "gap_lines": self.gap_lines, "peak_mb": self.budget.peak() >> 20});
             *self.source_summary.lock().unwrap_or_else(PoisonError::into_inner) = Some(summary);
         }
     }
@@ -917,10 +1050,13 @@ fn writer(folder: PathBuf, rx: Receiver<Msg>, begun: Instant, shared: WriterShar
     let mut closed = json!({"t": t, "type": "closed", "pictures": jpegs + video.as_ref().map_or(0, |v| v.written), "dropped": dropped.load(Ordering::Relaxed)});
     if let Some(video) = &video {
         closed["video_pictures"] = json!(video.written);
+        closed["video_encoders"] = json!(video.encoders);
         if !video.failures.is_empty() {
             closed["video_errors"] = json!(video.failures);
         }
     }
+    // What the PC could give: a recording that lost pictures to a slow encoder is read with the number of processors beside it.
+    closed["host"] = json!({"cpus": thread::available_parallelism().map_or(0, |n| n.get()), "os": std::env::consts::OS});
     if let Some(pipeline) = summary.lock().unwrap_or_else(PoisonError::into_inner).take() {
         closed["pipeline"] = pipeline;
     }
@@ -1283,6 +1419,10 @@ mod tests {
             (Some(12), Some(12), Some(0))
         );
         assert!(closed.get("video_errors").is_none(), "{closed}");
+        // Each encoder says how many pictures it took and how long handing them to ffmpeg took.
+        let encoders = closed["video_encoders"].as_array().expect("the closing line tells how each encoder did");
+        assert_eq!(encoders.iter().map(|e| e["written"].as_u64().unwrap()).sum::<u64>(), 12, "{closed}");
+        assert!(encoders.iter().all(|e| e["write_ms_mean"].is_number() && e["write_ms_max"].is_number()), "{closed}");
         assert_eq!(fs::read_dir(folder.join("frames")).unwrap().count(), 0);
         let session: SessionMeta = serde_json::from_slice(&fs::read(folder.join("session.json")).unwrap()).unwrap();
         let video = session.video.expect("the session tells that the pictures are in video");
@@ -1445,7 +1585,7 @@ mod tests {
         let dir = temp_dir("budget");
         let picture = Arc::new(RgbImage::from_fn(640, 480, |x, y| image::Rgb([(x * 7 + y * 3) as u8, (x ^ y) as u8, (x * y) as u8])));
         // Room for three pictures: the writers cannot keep up with a loop that offers them as fast as it runs.
-        let options = RecordOptions::keeping_all(dir.clone()).with_budget(3 * cost_of(&picture));
+        let options = RecordOptions::keeping_all(dir.clone()).with_budget(3 * cost_of(&picture)).without_thinning();
         let begun = Instant::now();
         let mut recorder = Recorder::begin(&options, meta(), begun).unwrap();
         let offered = 60u64;
@@ -1486,10 +1626,60 @@ mod tests {
     }
 
     #[test]
+    fn while_the_encoder_is_behind_one_picture_in_a_few_is_kept_and_the_recording_says_how_many_were_left_out() {
+        let dir = temp_dir("thinning");
+        let picture = Arc::new(RgbImage::from_fn(640, 480, |x, y| image::Rgb([(x * 5 + y) as u8, (x ^ y) as u8, (x + y) as u8])));
+        // Room for three pictures, and a loop that offers them as fast as it runs over ten seconds of capture time.
+        let options = RecordOptions::keeping_all(dir.clone()).with_budget(3 * cost_of(&picture));
+        let begun = Instant::now();
+        let mut recorder = Recorder::begin(&options, meta(), begun).unwrap();
+        assert_eq!(recorder.health()["stride"], 1);
+        let offered = 250u64;
+        for n in 1..=offered {
+            recorder.source(&stamped(0, n, begun + Duration::from_millis(40 * n), &picture));
+        }
+        let health = recorder.health();
+        assert!(health["stride"].as_u64().unwrap() > 1, "the budget was full for seconds: {health}");
+        assert!(health["thinned"].as_u64().unwrap() > 0, "{health}");
+        let folder = recorder.folder().to_path_buf();
+        recorder.close();
+
+        let lines = read_lines(&folder);
+        let thins: Vec<&Value> = lines.iter().filter(|l| l["type"] == "thin").collect();
+        assert!(!thins.is_empty() && thins[0]["stride"] == 2, "{thins:?}");
+        let closed = lines.last().unwrap();
+        let (kept, thinned) = (closed["source"]["kept"][0].as_u64().unwrap(), closed["source"]["thinned"][0].as_u64().unwrap());
+        // Nothing disappears without a word: every picture was kept, left out on purpose, or left out for want of room.
+        assert_eq!(kept + thinned + closed["dropped"].as_u64().unwrap(), offered, "{closed}");
+        assert!(thinned > 0);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_recording_that_keeps_up_is_not_thinned_and_tells_who_made_it() {
+        let dir = temp_dir("not-thinned");
+        let picture = Arc::new(RgbImage::from_pixel(64, 48, image::Rgb([9, 9, 9])));
+        let begun = Instant::now();
+        let mut recorder = Recorder::begin(&RecordOptions::keeping_all(dir.clone()), meta(), begun).unwrap();
+        for n in 1..=250u64 {
+            recorder.source(&stamped(0, n, begun + Duration::from_millis(40 * n), &picture));
+        }
+        assert_eq!(recorder.health()["stride"], 1);
+        let folder = recorder.folder().to_path_buf();
+        recorder.close();
+        let lines = read_lines(&folder);
+        assert!(lines.iter().all(|l| l["type"] != "thin"));
+        let closed = lines.last().unwrap();
+        assert_eq!(closed["source"]["thinned"][0], 0);
+        assert!(closed["host"]["cpus"].as_u64().unwrap() >= 1, "{closed}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn a_stretch_left_out_at_the_very_end_is_told_before_the_last_line() {
         let dir = temp_dir("budget-end");
         let picture = Arc::new(RgbImage::from_fn(640, 480, |x, y| image::Rgb([(x * 5 + y) as u8, (x ^ y) as u8, (x + y) as u8])));
-        let options = RecordOptions::keeping_all(dir.clone()).with_budget(cost_of(&picture));
+        let options = RecordOptions::keeping_all(dir.clone()).with_budget(cost_of(&picture)).without_thinning();
         let begun = Instant::now();
         let mut recorder = Recorder::begin(&options, meta(), begun).unwrap();
         for n in 1..=30u64 {

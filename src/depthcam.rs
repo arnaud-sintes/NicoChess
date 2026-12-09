@@ -213,19 +213,24 @@ mod windows_impl {
                 MFEnumDeviceSources(&attributes, &mut list, &mut count)?;
                 let devices = std::slice::from_raw_parts(list, count as usize);
                 let mut found: Option<IMFActivate> = None;
+                // What Media Foundation lists, for the message when the camera is not among it.
+                let mut listed: Vec<String> = Vec::new();
                 for device in devices.iter().flatten() {
                     let mut name = PWSTR::null();
                     let mut length = 0u32;
                     if device.GetAllocatedString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &mut name, &mut length).is_ok() {
                         let text = name.to_string().unwrap_or_default();
                         CoTaskMemFree(Some(name.0 as *const _));
+                        listed.push(format!("\"{text}\""));
                         if found.is_none() && same(&text, depth_name) {
                             found = Some(device.clone());
                         }
                     }
                 }
                 CoTaskMemFree(Some(list as *const _));
-                let device = found.with_context(|| format!("the depth camera \"{depth_name}\" is not plugged in"))?;
+                let device = found.with_context(|| {
+                    format!("the depth camera \"{depth_name}\" is not plugged in (Media Foundation lists: {})", listed.join(", "))
+                })?;
                 let source: IMFMediaSource =
                     device.ActivateObject().context("the depth camera cannot be opened (is another program using it?)")?;
                 let reader = MFCreateSourceReaderFromMediaSource(&source, None)?;

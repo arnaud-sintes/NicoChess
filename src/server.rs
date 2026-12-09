@@ -1001,6 +1001,7 @@ mod tests {
         let start = json!({"white": "Morphy", "black": "Duke", "started_at": "2026-11-04T10:15:30.000Z"});
         assert_eq!(rig.call("POST", "/api/game/start", ALICE, &start.to_string()).0, 200);
         assert_eq!(rig.state(BOB)["mode"], "playing");
+        assert!(rig.state(BOB)["recording"].is_null(), "no recording is made here");
         // A viewer can follow the game but not act on it.
         assert_eq!(rig.call("POST", "/api/game/undo", BOB, "").0, 403);
 
@@ -1120,6 +1121,9 @@ mod tests {
         wait_for("a frame", || rig.engine.latest_frame(0).is_some());
         assert_eq!(rig.call("POST", "/api/calibration", ALICE, &corners_json()).0, 200);
         assert_eq!(rig.call("POST", "/api/game/start", ALICE, r#"{"white":"A","black":"B"}"#).0, 200);
+        // The page is told how the recording is doing (it warns when the encoder is behind).
+        let recording = rig.state(BOB)["recording"].clone();
+        assert!(recording["limit_mb"].as_u64().unwrap() > 0 && recording["stride"] == 1, "{recording}");
         wait_for("checkmate", || rig.state(BOB)["game"]["over"] == true);
 
         // One folder, named after the start; the recording is closed by its own thread a moment after the game.

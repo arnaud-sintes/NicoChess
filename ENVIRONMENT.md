@@ -157,10 +157,16 @@ encoding costs about half a core of a PC. The program only starts `ffmpeg` and p
   next to `nicochess`, then the first on `PATH`. The program says at its start which it found, or that it found none
   and writes JPEG files. `--no-video` records JPEG files even when one is found.
 - The encoder: `libx264`, preset `veryfast`, `-crf 23` for a camera and for the depth view (`src/video.rs`),
-  a key picture every 50 pictures, run at a lower priority with two threads; Matroska files (`.mkv`), which can be
+  a key picture every 50 pictures, run at the priority of the program with two threads (below normal priority starved it on a busy PC: [docs/video-recording.md](docs/video-recording.md)); Matroska files (`.mkv`), which can be
   read even when the program was killed.
 - Never silent: when the encoder is too slow its queue grows (pictures wait in memory, up to the budget of
-  `--record-budget`, 2 GB) and the recorder warns at half of it; only past the budget are pictures dropped and counted
+  `--record-budget`, 2 GB) and the recorder warns at half of it: on the console, in the page (under the board while a game is
+  played: "The recording is falling behind", then "thin", then "losing pictures"), and with `backlog` lines (the memory waiting,
+  `encoded`: the pictures each encoder has written, `write_ms`: how long handing one to `ffmpeg` took, which is long when `ffmpeg`
+  does not get the processor). From half of the budget it **thins** the recording on purpose: one picture in 2 is kept, then 1 in 4,
+  8 or 16 while it stays behind (a `thin` line at each change, `thinned` in the `closed` line), and every picture again when the
+  queue is under a quarter, so that the recording is sparse but complete instead of full only until the budget is used up;
+  only past the budget (the thinning was not enough) are pictures dropped and counted
   (the `closed` line of `events.jsonl` says `dropped`, and `gap` lines say where); when it cannot start or dies, the recording notes a `video_lost` line
   and that camera goes on in JPEG files; the `closed` line lists `video_errors` and the folder keeps
   `ffmpeg-camN.log` when `ffmpeg` said something.
@@ -200,6 +206,19 @@ than 150 ms and took the pictures of the others in another order than their capt
 Pairing (format 6): `cargo run --release --example pipeline -- <recording>` shows by window how far in time the pictures that went together were
 (`skew`, mean and max) and how many looks had a view without a picture near enough (`unpair`); the `closed` line has the same for the whole game
 (`pair_skew_ms`, `unpaired`, for each view).
+
+**A report to read (`--replay-report <folder>`).** To see when and what went wrong in a game, give `--replay` a recording and
+`--replay-report` a folder (made if needed; with a folder of recordings, one sub-folder for each): it writes `report.md` there,
+with `img/` beside it (SVG boards, JPEG pictures of 480 pixels; zip the folder to send it). The file has the replay's own
+report, an index, then the steps in order. A step is a move the live program found, a move typed by hand, an undo, a
+promotion, or a move that the replay found and the game never had. It shows the live game's board (the move tinted), the
+replayed tracker's board (the squares that differ from the live board marked in red) and the newest picture of each
+camera given to the tracker, with its time. Moves the replay found that fit the game are only lines between the steps.
+Read the steps in order and stop at the first where a board does not match the pictures: that is the step to study (with
+`--replay-all`, on a recording made with `--record-all`, the pictures are the ones of that moment; with `--record` only
+the kept ones exist, so a picture may be seconds older than the step). The pictures are as the tracker was given them
+(turned, adjusted). `--replay-free` makes the replayed board the tracker's own game, which is where the two diverge.
+Where the recorder left pictures out (`gap` lines), the report says how many, once, at the top.
 
 **Tags and skipped looks (format 7).** Every picture the tracker is given gets tags from a rough look at it (`src/tags.rs`; about a sixteenth
 of what the tracker reads): `duplicate` (no square differs from the picture before by more than the sensor's noise, 4 grey levels with the light of the
@@ -281,7 +300,7 @@ Stop only the processes you started: `taskkill /IM chrome.exe` would close the u
 | Target | Games | Calibration and picture settings |
 |---|---|---|
 | Any, run by hand | `--data-dir` (default `./data`) | `--calibration` (default `./calibration.json`) and `picture.json` next to it |
-| Windows package | `%LOCALAPPDATA%\NicoChess\games` | `%LOCALAPPDATA%\NicoChess\calibration.json`, `picture.json` |
+| Windows package | `%LOCALAPPDATA%\NicoChess\games` | `%LOCALAPPDATA%\NicoChess\calibration.json`, `picture.json`; `camera-report.txt` (the last reports about cameras that failed) next to them |
 | Linux service | `/var/lib/nicochess/games` | `/var/lib/nicochess/calibration.json`, `picture.json` |
 | Android | app files folder, `games/` | app files folder, `calibration.json`, `picture.json`; choices in SharedPreferences `nicochess` |
 
@@ -290,6 +309,7 @@ Stop only the processes you started: `taskkill /IM chrome.exe` would close the u
 | Symptom | Cause and fix |
 |---|---|
 | `cannot listen on 0.0.0.0:8080 ... forbidden by its access permissions (os error 10013)` | Windows reserved the port (Docker Desktop, Hyper-V). List them with `netsh int ipv4 show excludedportrange protocol=tcp` and pass `--listen` with a free port, for example `127.0.0.1:28080`. Without `--listen` the Windows program picks one by itself |
+| A camera that Windows lists but NicoChess cannot open (for example `cannot open camera 1 ("..."): Could not open device 1`) | Run `List cameras.bat` (or `--probe`): it lists what Windows offers with the device path, tries every camera, and shows the Windows camera privacy settings and the programs that often hold a camera. A failure while the program runs is told once, with the same report, on the console and in `camera-report.txt` next to `calibration.json` (the newest five reports): ask the person for that file. Usual causes: another program holds the camera, the privacy settings, the wrong entry of a camera with several (an Intel RealSense lists RGB and depth apart), a USB 2 port |
 | Black or frozen camera picture | Another program uses the camera (Teams, Zoom, the Camera app): close it and restart. Run `--probe` to see what the camera offers. A camera that stops delivering pictures is reported on the page and reopened |
 | Docker script ends "successfully" but there is no new file | Docker Desktop was not running or a step failed quietly. Read the log; check the date of `dist\` files; start Docker Desktop and retry |
 | `docker` errors turn into PowerShell errors | Run the script through `powershell -NoProfile -ExecutionPolicy Bypass -File ...` from Bash |

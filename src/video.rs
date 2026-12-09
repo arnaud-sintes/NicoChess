@@ -78,8 +78,11 @@ pub fn find_ffmpeg() -> Option<PathBuf> {
     std::env::split_paths(&path).map(|dir| dir.join(program_name())).find(|candidate| candidate.is_file())
 }
 
-/// A command for `ffmpeg` that keeps out of the way of the game: no console window and a lower priority on Windows (the
-/// tracker must never wait for the encoder).
+/// A command for `ffmpeg`: no console window on Windows. It runs at the priority of the program, NOT lower: on 2026-12-07 a
+/// recording on a PC whose cores were all busy encoded 3.6 pictures a second against 47 offered, because an `ffmpeg` at
+/// below normal priority only gets what the other threads leave, and on a busy PC that is next to nothing (measured with
+/// two encoders on two logical CPUs and two busy threads: 0.2 pictures a second). A late tracker loses nothing (its
+/// pictures wait), a starved encoder loses the recording.
 fn command(ffmpeg: &Path) -> Command {
     let mut command = Command::new(ffmpeg);
     command.arg("-hide_banner").args(["-loglevel", "error"]);
@@ -87,8 +90,7 @@ fn command(ffmpeg: &Path) -> Command {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        command.creation_flags(CREATE_NO_WINDOW);
     }
     command
 }
@@ -198,6 +200,10 @@ struct Shared {
     written: AtomicU64,
     lost: AtomicU64,
     failed: AtomicBool,
+    /// The time the encoder thread spent inside the write of a picture to `ffmpeg` (microseconds, in all, and the longest
+    /// one): the write waits until `ffmpeg` has taken the whole picture, so it is how fast `ffmpeg` really consumes them.
+    write_us: AtomicU64,
+    write_max_us: AtomicU64,
     reason: Mutex<String>,
     /// The room of the pictures that wait for the encoder: it gives it back for each picture it is done with.
     budget: Arc<Budget>,
@@ -209,6 +215,8 @@ impl Shared {
             written: AtomicU64::new(0),
             lost: AtomicU64::new(0),
             failed: AtomicBool::new(false),
+            write_us: AtomicU64::new(0),
+            write_max_us: AtomicU64::new(0),
             reason: Mutex::new(String::new()),
             budget,
         }
@@ -253,6 +261,9 @@ pub struct Totals {
     pub lost: u64,
     /// Why the encoder failed, if it did.
     pub failure: Option<String>,
+    /// The time spent writing the pictures to `ffmpeg` (microseconds, in all, and the longest single write).
+    pub write_us: u64,
+    pub write_max_us: u64,
 }
 
 impl VideoWriter {
@@ -306,6 +317,11 @@ impl VideoWriter {
         self.shared.failed.load(Ordering::SeqCst)
     }
 
+    /// How far the encoder is: the pictures it has written to `ffmpeg` so far, and the microseconds that took.
+    pub fn progress(&self) -> (u64, u64) {
+        (self.shared.written.load(Ordering::SeqCst), self.shared.write_us.load(Ordering::Relaxed))
+    }
+
     /// Why the encoder failed.
     pub fn failure(&self) -> Option<String> {
         self.failed().then(|| self.shared.reason.lock().unwrap_or_else(PoisonError::into_inner).clone())
@@ -321,6 +337,8 @@ impl VideoWriter {
             written: self.shared.written.load(Ordering::SeqCst),
             lost: self.shared.lost.load(Ordering::SeqCst),
             failure: self.failure(),
+            write_us: self.shared.write_us.load(Ordering::Relaxed),
+            write_max_us: self.shared.write_max_us.load(Ordering::Relaxed),
         }
     }
 }
@@ -348,15 +366,22 @@ fn encode(
         // Written or lost, the picture no longer waits: its room in the budget is free again.
         let _release = budget.giving_back(cost_of(&image));
         match sink.as_mut() {
-            Some(sink) if !shared.failed.load(Ordering::SeqCst) => match sink.write(image.as_raw()) {
-                Ok(()) => {
-                    shared.written.fetch_add(1, Ordering::SeqCst);
+            Some(sink) if !shared.failed.load(Ordering::SeqCst) => {
+                let began = std::time::Instant::now();
+                let result = sink.write(image.as_raw());
+                let us = began.elapsed().as_micros() as u64;
+                shared.write_us.fetch_add(us, Ordering::Relaxed);
+                shared.write_max_us.fetch_max(us, Ordering::Relaxed);
+                match result {
+                    Ok(()) => {
+                        shared.written.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(e) => {
+                        shared.fail(format!("cannot write to ffmpeg: {e}"));
+                        shared.lost.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
-                Err(e) => {
-                    shared.fail(format!("cannot write to ffmpeg: {e}"));
-                    shared.lost.fetch_add(1, Ordering::SeqCst);
-                }
-            },
+            }
             _ => {
                 shared.lost.fetch_add(1, Ordering::SeqCst);
             }
@@ -587,7 +612,8 @@ pub mod tests {
         // A picture of another size cannot go into this video.
         assert_eq!(writer.push(&Arc::new(RgbImage::new(20, 8))), Push::Unusable);
         let totals = writer.finish();
-        assert_eq!(totals, Totals { written: 5, lost: 0, failure: None });
+        assert_eq!((totals.written, totals.lost, totals.failure), (5, 0, None));
+        assert!(totals.write_max_us <= totals.write_us, "the longest write is part of the total");
 
         let mut reader = Pictures::with_ffmpeg(&dir, fake_ffmpeg());
         reader.note_video(&serde_json::json!({"type": "video", "file": "cam0.mkv", "width": 16, "height": 8}));

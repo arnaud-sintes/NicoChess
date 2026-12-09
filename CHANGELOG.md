@@ -5,6 +5,46 @@ and as the version of the Android app. Each release is a tag `vX.Y.Z` on GitHub 
 (see `scripts/release.ps1`). Versions follow semantic versioning while the project is below 1.0: a new
 minor number may change behaviour, a patch number only fixes things.
 
+## 0.13.0
+
+**Not tried at a real board, and the encoder fix is not proven on the tester's PC.** The tests (305) pass, a run with a real 
+`ffmpeg` on this PC showed the new fields, and the starvation was reproduced in emulation. Thinning was only unit-tested, the camera 
+report only on one working webcam, and the Linux part of the camera report was not compiled.
+
+- **The video encoder was starved on a busy PC: it now has the priority of the program.** A tester's `--record-all` on
+  2026-12-07 lost 92% of its pictures: `ffmpeg` ran at below normal priority, and when the processors are busy such a process
+  gets next to nothing. Reproduced by feeding the program's own `VideoWriter` and the same `ffmpeg` with the processors limited
+  and busy threads beside it: 0.2 pictures a second per encoder at below normal priority, 34 at normal; 2.5 against 63 on four
+  processors ([docs/video-recording.md](docs/video-recording.md)). Not shown: that the tester's PC was starved the same way (its
+  log does not say how many processors it has).
+- **A recording that falls behind is thin but complete.** From half of the memory budget the recorder keeps one picture in 2, 4,
+  8 or 16 (the stride grows every two seconds while it stays behind, and shrinks again under a quarter of the budget), and says
+  so: `thin` lines, `thinned` in the `closed` line, and a note in the replay report. Before, the budget filled and pictures were then
+  lost at random for the rest of the game. `--record` (sampled pictures) is not affected.
+- **The page says when the recording is falling behind** (under the board while a game is played): behind, thin, or losing
+  pictures. It reads the new `recording` field of the state.
+- **The recording says how the encoder did:** `backlog` lines carry the pictures each encoder has written and how long handing
+  one to `ffmpeg` took (`encoded`, `write_ms`); the `closed` line has `video_encoders` (for each video: pictures, time spent
+  writing, mean and longest write) and `host` (the number of processors, the system).
+- **`--replay-report <folder>`: a replay that tells the game step by step** (`src/debugreport.rs`). With `--replay`, it writes
+  `report.md` (and the boards and small pictures it shows, in `img/`: the folder can be zipped and sent). Each step (a move the
+  program found, a move typed by hand, an undo, a move the replay found that the game never had) shows the board as the
+  live program had it, the board as the replayed tracker has it with the squares where they differ marked, and the
+  pictures of the cameras at that moment; the file begins with the replay's own report and an index of the steps, and says
+  where the recording is incomplete. Tried on the recording of 2026-12-07 (72 steps; the pictures were mostly lost to the
+  recorder's memory budget, so most steps show a replay that was behind). Best on a complete `--record-all` recording.
+- **A camera that cannot be opened is explained.** People reported cameras visible in Windows but unusable in NicoChess
+  with nothing to report. Now, once for each failure (it was a line every two seconds), the console and a file
+  `camera-report.txt` in the data folder (next to `calibration.json`; the newest five reports) tell what Windows lists
+  with the device path, which camera was asked for (the error now names it: Windows words its error in the language of the
+  person and does not say which camera it means), the Windows camera privacy settings and policy, and the running programs
+  that often hold a camera (Teams, Zoom, the Camera app, the RealSense viewer, a second NicoChess). The same is told when a
+  camera that opened stops giving pictures, and for the depth camera (whose message also lists what Media Foundation offers).
+- `--probe` (and `List cameras.bat`) no longer ends on an error alone when the camera asked for cannot be opened: it prints
+  the report, tries to open every camera of the list, and saves the text in `camera-report.txt`.
+- Not tried: a real camera that fails to open. The report was run on a PC with one working camera and a number that does
+  not exist, and the parts that read text are tested. The Linux part of the report is written but not compiled here.
+
 ## 0.12.0
 
 **Not tried at a real board with this version.** What is below was measured on the eleven games recorded on 2026-11-30

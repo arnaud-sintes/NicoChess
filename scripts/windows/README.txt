@@ -24,6 +24,14 @@ cameras differently. Changing the camera forgets the calibration of the board.
 You can also start with a camera number:  Start NicoChess.bat 1  ("List cameras.bat"
 shows the numbers); a number given this way beats the remembered choice.
 
+A camera that Windows lists but NicoChess cannot use: run "List cameras.bat". It tells what
+Windows lists (with the device path), whether each camera opens, the Windows camera
+settings, and the programs that often hold a camera (Teams, Zoom, the Camera app, the
+RealSense viewer). It saves all of it in %LOCALAPPDATA%\NicoChess\camera-report.txt: send
+that file with the report. The same report is written there, and shown in the black window,
+whenever a camera fails while NicoChess runs. An Intel RealSense lists a colour camera
+(RGB) and a depth one: the colour one is the camera, the depth one is the box under it.
+
 From a phone or tablet
 ----------------------
 The black window prints an address such as http://192.168.1.20:8080 : open it on a

@@ -360,6 +360,9 @@ struct Cam {
     /// What the camera is, as the source says it ("" while it is off).
     source: String,
     camera_error: Option<String>,
+    /// The failure told on the console last, so that a failure that goes on is told once. Forgotten when the camera
+    /// opens again: the next failure is news.
+    told_error: Option<String>,
     /// When a picture last came.
     last_frame: Option<Instant>,
     /// The pictures are the size the calibration was made for (or there is no calibration).
@@ -374,6 +377,7 @@ impl Cam {
             picture,
             source: String::new(),
             camera_error: None,
+            told_error: None,
             last_frame: None,
             size_ok: true,
             follow: Follow { last: None, count: 0, shift: 0.0, every: FOLLOW_EVERY, anchor: None, last_save: None },
@@ -878,8 +882,7 @@ impl Engine {
                                 self.offer_depth_picture(link);
                             }
                             Err(e) => {
-                                eprintln!("depth: {e:#}");
-                                link.set_error(Some(format!("{e:#}")));
+                                self.depth_failed(link, &name, format!("{e:#}"));
                                 break;
                             }
                         }
@@ -893,10 +896,7 @@ impl Engine {
                         }
                     }
                 }
-                Err(e) => {
-                    eprintln!("depth: {e:#}");
-                    link.set_error(Some(format!("{e:#}")));
-                }
+                Err(e) => self.depth_failed(link, &name, format!("{e:#}")),
             }
             link.set_source(String::new());
             self.hub.notify();
@@ -1031,6 +1031,16 @@ impl Engine {
         }
     }
 
+    /// A depth camera that could not be opened, or stopped giving pictures: said once (it is tried again every two
+    /// seconds), with the report about the cameras that Windows lists.
+    fn depth_failed(&self, link: &DepthLink, name: &str, message: String) {
+        if link.status().error.as_deref() != Some(message.as_str()) {
+            eprintln!("depth: {message}");
+            crate::camera::report_failure("depth camera", name, &message);
+        }
+        link.set_error(Some(message));
+    }
+
     fn camera_is_wanted(&self) -> bool {
         *self.camera_wanted.grab()
     }
@@ -1062,6 +1072,8 @@ impl Engine {
             if description.is_empty() {
                 inner.cams[cam].size_ok = true;
                 Self::size_notice(&mut inner);
+            } else {
+                inner.cams[cam].told_error = None;
             }
             inner.cams[cam].source = description;
         }
@@ -1069,12 +1081,22 @@ impl Engine {
     }
 
     fn camera_failed(&self, cam: usize, message: String) {
-        if cam == 0 {
-            eprintln!("camera: {message}");
-        } else {
-            eprintln!("camera 2: {message}");
+        // The camera is tried again every two seconds: the same failure is told once, not every time.
+        let repeated = {
+            let mut inner = self.inner.grab();
+            let repeated = inner.cams[cam].told_error.as_deref() == Some(message.as_str());
+            inner.cams[cam].told_error = Some(message.clone());
+            inner.cams[cam].camera_error = Some(message);
+            repeated
+        };
+        if !repeated {
+            let told = self.inner.grab().cams[cam].told_error.clone().unwrap_or_default();
+            if cam == 0 {
+                eprintln!("camera: {told}");
+            } else {
+                eprintln!("camera 2: {told}");
+            }
         }
-        self.inner.grab().cams[cam].camera_error = Some(message);
         self.hub.notify();
     }
 
@@ -2029,6 +2051,8 @@ impl Engine {
             "game": game,
             "clock": clock,
             "notice": inner.notice,
+            // How the recording of the game is doing (null when none is made): the page warns when the encoder is behind.
+            "recording": inner.recorder.as_ref().map(|recorder| recorder.health()),
             "clients": self.clients.load(Ordering::SeqCst),
         })
     }

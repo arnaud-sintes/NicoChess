@@ -1293,7 +1293,8 @@ function renderLive(ctl) {
     setText(statusEl, (STATUS[st] || st) + ' ' + turn + ' to move.'
       + (twoCameras ? (used >= 2 ? ' Two cameras are watching.' : ' Only one camera is giving a picture.') : '')
       + (depthOn ? (S.depth.in_use && !S.depth.ignored ? ' The depth is helping.' : ' The depth is not being used (see the Calibrate tab).') : '')
-      + (S.tracker.lag_ms > 1000 ? ' Catching up: the moves shown are about ' + Math.round(S.tracker.lag_ms / 1000) + ' s behind the board.' : ''));
+      + (S.tracker.lag_ms > 1000 ? ' Catching up: the moves shown are about ' + Math.round(S.tracker.lag_ms / 1000) + ' s behind the board.' : '')
+      + recordingWarning(S.recording));
     statusEl.dataset.state = st;
   } else {
     setText(statusEl, over ? 'Game over: ' + g.result + (g.termination ? ' (' + g.termination + ')' : '') + '.' : 'The recording is stopped.');
@@ -1600,6 +1601,15 @@ warp.onerror = () => { if (warpOn) { warpOn = false; setTimeout(cameraLoops, 100
 function cameraLoops() {
   liveStream(tab === 'calibrate' && S && S.role === 'controller' && S.mode !== 'idle' && camUsable());
   warpStream(tab === 'calibrate' && S && S.mode !== 'idle' && calOf(camN) && camUsable());
+}
+
+// What to tell about the recording of the game when its encoder or disk cannot keep up with the cameras. Nothing when all is well.
+function recordingWarning(r) {
+  if (!r) return '';
+  if (r.dropped > 0) return ' The recording is losing pictures: the PC cannot encode the video as fast as the cameras give pictures (' + r.dropped + ' left out). The game is not affected.';
+  if (r.stride > 1) return ' The recording is thin: the PC cannot encode the video as fast as the cameras give pictures, so only one picture in ' + r.stride + ' is kept. The game is not affected.';
+  if (r.limit_mb > 0 && r.waiting_mb * 2 >= r.limit_mb) return ' The recording is falling behind (' + r.waiting_mb + ' MB of ' + r.limit_mb + ' MB wait for the encoder): close other programs, or pictures will be left out.';
+  return '';
 }
 
 // Speed figures under the camera picture, once in a while.

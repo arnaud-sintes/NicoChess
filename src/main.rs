@@ -78,6 +78,11 @@ OPTIONS:
     --replay-free            with --replay: a free run. The tracker is never put back on the position the live game
                              was in (the usual replay does that at every move the live program found), so it
                              lives with its own decisions to the end, as a changed program would on the same pictures
+    --replay-report <DIR>    with --replay: also write the game step by step as DIR/report.md (one sub-folder for each
+                             recording when --replay is given a folder of them): for each move found, typed or
+                             undone, the board as the live program had it, the board as the replay has it (the
+                             squares where they differ are marked) and the pictures of the cameras, to see when and
+                             what went wrong. Best with --replay-all on a recording made with --record-all
     --replay-thin            with --replay: skip the look at every picture that is the same as the one last looked
                              at, on a board the tracker is sure of that has been quiet for seconds (what --thin
                              always does live), to see whether that changes what it finds. A recording of a program
@@ -186,6 +191,7 @@ fn run() -> Result<()> {
     let replay_verbose = args.contains("--replay-verbose");
     let replay_all = args.contains("--replay-all");
     let replay_free = args.contains("--replay-free");
+    let replay_report: Option<PathBuf> = args.opt_value_from_str("--replay-report")?;
     let record_budget_mb: Option<usize> = args.opt_value_from_str("--record-budget")?;
     let ffmpeg_option: Option<PathBuf> = args.opt_value_from_str("--ffmpeg")?;
     let no_video = args.contains("--no-video");
@@ -205,10 +211,10 @@ fn run() -> Result<()> {
     }
     if let Some(path) = replay {
         let feed = if replay_all { replay::Feed::EveryPicture } else { replay::Feed::AsLive };
-        return replay::run(&path, &overrides, replay_verbose, feed, replay_free);
+        return replay::run(&path, &overrides, replay_verbose, feed, replay_free, replay_report.as_deref());
     }
-    if replay_verbose || replay_all || replay_free || overrides.thin {
-        bail!("--replay-verbose, --replay-all, --replay-free and --replay-thin go with --replay");
+    if replay_verbose || replay_all || replay_free || overrides.thin || replay_report.is_some() {
+        bail!("--replay-verbose, --replay-all, --replay-free, --replay-thin and --replay-report go with --replay");
     }
     if record_budget_mb.is_some() && !record_all {
         bail!("--record-budget goes with --record-all");
@@ -219,8 +225,18 @@ fn run() -> Result<()> {
     if !(record_every >= 0.0 && record_every.is_finite()) {
         bail!("--record-every must be 0 or more");
     }
+    // Reports about cameras that could not be opened are kept next to the calibration, where a person finds them.
+    camera::set_report_file(calibration_path.with_file_name("camera-report.txt"));
     if probe {
-        print!("{}", camera::probe(&device)?);
+        let text = camera::probe(&device)?;
+        print!("{text}");
+        if let Some(path) = camera::save_report(&text) {
+            println!(
+                "
+This was also saved in {}: send that file with the report of a problem.",
+                path.display()
+            );
+        }
         return Ok(());
     }
     let fps = fps_option.or_else(|| nicochess::engine::remembered_fps(&calibration_path)).unwrap_or(if cfg!(windows) { 25.0 } else { 3.0 });

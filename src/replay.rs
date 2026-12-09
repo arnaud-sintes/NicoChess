@@ -12,6 +12,7 @@
 //! The pictures are fed at the times they were taken, so the replay is as fast as the computer, not the game.
 
 use crate::analysis::{Analyzer, Context as LookContext, Item, Pairing, Thin};
+use crate::debugreport::DebugReport;
 use crate::game::{fen_of, parse_fen, san_of, uci_of};
 use crate::record::{FORMAT, SessionMeta};
 use crate::tracker::{Detection, Status, Tracker, TrackerConfig};
@@ -227,7 +228,7 @@ pub fn replay_folder(folder: &Path, overrides: &TrackerOverrides, verbose: bool)
 
 /// Replays one recording, feeding the tracker as `feed` says.
 pub fn replay_folder_with(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed: Feed) -> Result<Report> {
-    replay_inner(folder, overrides, verbose, feed, false)
+    replay_inner(folder, overrides, verbose, feed, false, None)
 }
 
 /// Replays one recording in FREE RUN: the tracker is never put back on the position the live game was in (the usual
@@ -237,10 +238,30 @@ pub fn replay_folder_with(folder: &Path, overrides: &TrackerOverrides, verbose: 
 /// judged by (`tools/groundtruth` `regress`). Moves typed by hand, undo and doubts of the live game are not applied,
 /// since they were answers to what the live tracker had done.
 pub fn replay_folder_free(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed: Feed) -> Result<Report> {
-    replay_inner(folder, overrides, verbose, feed, true)
+    replay_inner(folder, overrides, verbose, feed, true, None)
 }
 
-fn replay_inner(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed: Feed, free: bool) -> Result<Report> {
+/// Replays one recording and tells the game step by step into `debug` (see `debugreport`): what the live program had, what
+/// the replayed tracker has, and the pictures of each step. `free` is a free run, as `replay_folder_free`.
+pub fn replay_folder_debug(
+    folder: &Path,
+    overrides: &TrackerOverrides,
+    verbose: bool,
+    feed: Feed,
+    free: bool,
+    debug: &mut DebugReport,
+) -> Result<Report> {
+    replay_inner(folder, overrides, verbose, feed, free, Some(debug))
+}
+
+fn replay_inner(
+    folder: &Path,
+    overrides: &TrackerOverrides,
+    verbose: bool,
+    feed: Feed,
+    free: bool,
+    mut debug: Option<&mut DebugReport>,
+) -> Result<Report> {
     let session_path = folder.join("session.json");
     let meta: SessionMeta =
         serde_json::from_slice(&std::fs::read(&session_path).with_context(|| format!("cannot read {}", session_path.display()))?)
@@ -257,6 +278,9 @@ fn replay_inner(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed
     }
     // A recording in video needs ffmpeg: say so before anything else.
     pictures.require_ffmpeg_for_videos()?;
+    if let Some(d) = debug.as_deref_mut() {
+        d.set_live(&meta.start_fen);
+    }
     let mut unreadable = 0usize;
     // A recording of every picture: the pictures are told one by one by `frame` lines with a number (`seq`), and the `look`
     // lines name the ones that the tracker was given together. They are found before anything is replayed, since a look can
@@ -378,6 +402,9 @@ fn replay_inner(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed
         {
             now = base + Duration::from_secs_f64(at.max(0.0));
         }
+        if let Some(d) = debug.as_deref_mut() {
+            debug_line(d, event);
+        }
         match event.kind.as_str() {
             "views" => {
                 // Which cameras gave pictures from now on (see the engine).
@@ -462,6 +489,9 @@ fn replay_inner(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed
                             Some(settings) if every_picture => settings.adjust(&image).unwrap_or(image),
                             _ => image,
                         };
+                        if let Some(d) = debug.as_deref_mut() {
+                            d.note_picture(*camera, event.t, &image);
+                        }
                         *place = Some(image);
                     }
                 }
@@ -596,16 +626,68 @@ fn replay_inner(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed
                         doubtful,
                         if ok { "" } else { "   WRONG: a position the game never had" }
                     );
+                    if let Some(d) = debug.as_deref_mut() {
+                        // A move that fits the game is a line (the live program's own line of it follows as a step); one that
+                        // does not is a step of its own, to look at the pictures.
+                        let said = format!("the replay found {}{doubtful}", sans_of(&before, &moves));
+                        if ok {
+                            d.line(event.t, &said);
+                        } else {
+                            let detail = format!(
+                                "{said}. The live game never had this position: look at the pictures to see which of the two was wrong."
+                            );
+                            d.step(event.t, &format!("replay found {} (wrong)", sans_of(&before, &moves)), &detail, &after, &[])?;
+                        }
+                    }
                 }
             }
-            "detect" if free => summary.live_found += 1,
+            "detect" if free => {
+                summary.live_found += 1;
+                if let Some(d) = debug.as_deref_mut() {
+                    d.set_live(event.text("fen"));
+                    let moves = event.data["san"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+                        .unwrap_or_default();
+                    let uci: Vec<String> = event.data["moves"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let replay_had = fen_of(analyzer.tracker.position());
+                    d.step(
+                        event.t,
+                        &format!("live found {moves}"),
+                        "The program found this during the game. This is a free run: the replayed tracker is left on its own position.",
+                        &replay_had,
+                        &uci,
+                    )?;
+                }
+            }
             "detect" => {
                 summary.live_found += 1;
                 let moves = event.data["san"]
                     .as_array()
                     .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
                     .unwrap_or_default();
-                if checkpoint(&mut analyzer.tracker, event.text("fen"))? {
+                let replay_had = fen_of(analyzer.tracker.position());
+                let put = checkpoint(&mut analyzer.tracker, event.text("fen"))?;
+                if let Some(d) = debug.as_deref_mut() {
+                    d.set_live(event.text("fen"));
+                    let uci: Vec<String> = event.data["moves"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let mut detail = if key_of(&replay_had) == key_of(event.text("fen")) {
+                        "The program found this by itself, and the replayed tracker found it too.".to_string()
+                    } else {
+                        "The program found this; the replayed tracker had not (it is put on this position here, as a person typing the move would).".to_string()
+                    };
+                    if let Some(certainty) = event.data["doubt"]["certainty"].as_f64() {
+                        let _ = write!(detail, " The program was doubtful: {:.0}% sure.", 100.0 * certainty);
+                    }
+                    d.step(event.t, &format!("live found {moves}"), &detail, &replay_had, &uci)?;
+                }
+                if put {
                     summary.behind += 1;
                     let _ =
                         writeln!(text, "{:>8.1}s  live found {moves}; the replay had not: put on the position   [{last_file}]", event.t);
@@ -619,10 +701,26 @@ fn replay_inner(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed
                 summary.live_typed += usize::from(event.kind == "manual");
                 summary.live_undone += usize::from(event.kind == "undo");
                 let _ = writeln!(text, "{:>8.1}s  {} during the game (not applied in a free run)", event.t, event.kind);
+                if let Some(d) = debug.as_deref_mut() {
+                    d.set_live(event.text("fen"));
+                    let replay_had = fen_of(analyzer.tracker.position());
+                    let what = if event.kind == "manual" { format!("typed by hand: {}", event.text("text")) } else { event.kind.clone() };
+                    d.step(event.t, &what, "Not applied to the replayed tracker: this is a free run.", &replay_had, &[])?;
+                }
             }
             "manual" => {
                 summary.live_typed += 1;
                 let typed = event.text("text");
+                let replay_had = fen_of(analyzer.tracker.position());
+                if let Some(d) = debug.as_deref_mut() {
+                    d.set_live(event.text("fen"));
+                    let detail = if key_of(&replay_had) == key_of(event.text("fen")) {
+                        "A person typed this move, but the replayed tracker had found it by itself."
+                    } else {
+                        "A person typed this move: the live program had not found it, and the replayed tracker had not either."
+                    };
+                    d.step(event.t, &format!("typed by hand: {typed}"), detail, &replay_had, &[])?;
+                }
                 if checkpoint(&mut analyzer.tracker, event.text("fen"))? {
                     summary.behind += 1;
                     let _ = writeln!(
@@ -644,6 +742,17 @@ fn replay_inner(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed
                     summary.live_undone += 1;
                 }
                 let _ = writeln!(text, "{:>8.1}s  {} during the game", event.t, event.kind);
+                if let Some(d) = debug.as_deref_mut() {
+                    d.set_live(event.text("fen"));
+                    let replay_had = fen_of(analyzer.tracker.position());
+                    d.step(
+                        event.t,
+                        &event.kind,
+                        "A person did this during the game; the replayed tracker is put on the position it gave.",
+                        &replay_had,
+                        &[],
+                    )?;
+                }
                 // These change the position outside the tracker, whatever it believes.
                 let position = parse_fen(event.text("fen")).context("a position of the recording")?;
                 if event.kind == "undo" {
@@ -719,7 +828,7 @@ fn replay_inner(folder: &Path, overrides: &TrackerOverrides, verbose: bool, feed
     if missing > 0 {
         let _ = writeln!(
             text,
-            "{missing} pictures that the tracker was given live are not in the recording (left out by a full budget, or a depth picture with no flat surface in it)."
+            "{missing} pictures that the tracker was given live are not in the recording (left out by a full budget, left out on purpose while the encoder was behind (`thin` lines), or a depth picture with no flat surface in it)."
         );
     }
     if summary.thinned > 0 {
@@ -819,6 +928,39 @@ fn status_text(status: Status) -> &'static str {
     }
 }
 
+/// What the recording notes between the steps of a debug report: the lines that have no board of their own.
+fn debug_line(debug: &mut DebugReport, event: &Event) {
+    match event.kind.as_str() {
+        "unsure" => {
+            let shown: Vec<String> = event.data["candidates"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .take(3)
+                        .map(|c| format!("{} ({:.0}%)", c["san"].as_str().unwrap_or("?"), 100.0 * c["chance"].as_f64().unwrap_or(0.0)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            debug.line(event.t, &format!("the live program was unsure, candidates: {}", shown.join(", ")));
+        }
+        "rejected" => debug.line(event.t, &format!("the live program found moves that the game refused: {}", event.text("text"))),
+        "end" => debug.line(event.t, &format!("game over: {} {}", event.text("result"), event.text("reason"))),
+        "relearn" => debug.line(event.t, "the squares were learned again"),
+        "thin" => debug.line(
+            event.t,
+            &format!(
+                "the encoder was behind: one picture in {} was kept from here ({} MB waiting)",
+                event.data["stride"], event.data["waiting_mb"]
+            ),
+        ),
+        "calibration" => {
+            debug.line(event.t, &format!("calibration {} (camera {})", event.text("how"), event.data["cam"].as_u64().unwrap_or(0) + 1))
+        }
+        "gap" => debug.left_out(event.data["cam"].as_u64().unwrap_or(0) as usize, event.data["count"].as_u64().unwrap_or(0)),
+        _ => {}
+    }
+}
+
 /// The game was in `fen` at this moment. If the tracker believes something else it is put there, as a person
 /// typing the move would. True when it had to be put.
 fn checkpoint(tracker: &mut Tracker, fen: &str) -> Result<bool> {
@@ -831,11 +973,21 @@ fn checkpoint(tracker: &mut Tracker, fen: &str) -> Result<bool> {
 }
 
 /// Replays a recording folder, or every recording in a folder that holds some. Prints the reports.
-pub fn run(path: &Path, overrides: &TrackerOverrides, verbose: bool, feed: Feed, free: bool) -> Result<()> {
+///
+/// With `report_dir`, each recording is also told step by step in a Markdown file (see `debugreport`): in `report_dir` itself
+/// for one recording, in a sub-folder named after each of them for several.
+pub fn run(path: &Path, overrides: &TrackerOverrides, verbose: bool, feed: Feed, free: bool, report_dir: Option<&Path>) -> Result<()> {
     let folders = recordings_in(path)?;
     let mut total = Summary::default();
     for folder in &folders {
-        let report = if free {
+        let report = if let Some(base) = report_dir {
+            let dir = if folders.len() == 1 { base.to_path_buf() } else { base.join(folder.file_name().unwrap_or_default()) };
+            let mut debug = DebugReport::new(&dir)?;
+            let report = replay_folder_debug(folder, overrides, verbose, feed, free, &mut debug)?;
+            let written = debug.finish(&folder.display().to_string(), &report.text)?;
+            println!("The step-by-step report of {} is in {}", folder.display(), written.display());
+            report
+        } else if free {
             replay_folder_free(folder, overrides, verbose, feed)?
         } else {
             replay_folder_with(folder, overrides, verbose, feed)?
@@ -1049,6 +1201,41 @@ mod tests {
         assert!(report.text.contains("typed by hand during the game: e5; the replay found it by itself"), "{}", report.text);
         assert!(report.text.contains("typed by hand during the game: Nf3; the replay had not found it either"), "{}", report.text);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_debug_report_tells_each_step_with_both_boards_and_the_pictures() {
+        let dir = scratch("debug-report");
+        let steps = synthetic::game_steps(&["e4", "e5", "Nf3"]);
+        let fens = fens_after(&["e4", "e5", "Nf3"]);
+        let mut session = Session::new(&dir);
+        session.show(&synthetic::start_grid(), 7);
+        session.show(&steps[0].after, 4);
+        session.note("detect", json!({"moves": ["e2e4"], "san": ["e4"], "fen": fens[1]}));
+        session.show(&steps[1].after, 4);
+        session.note("manual", json!({"text": "e5", "fen": fens[2]}));
+        // Nf3 typed, and nothing moved on the picture: the replayed tracker is behind at this step.
+        session.show(&steps[1].after, 4);
+        session.note("manual", json!({"text": "Nf3", "fen": fens[3]}));
+        session.note("end", json!({"result": "*", "reason": "abandoned", "fen": fens[3]}));
+        let folder = session.recorder.folder().to_path_buf();
+        session.recorder.close();
+
+        let out = scratch("debug-report-out");
+        let mut debug = DebugReport::new(&out).unwrap();
+        let report = replay_folder_debug(&folder, &TrackerOverrides::default(), false, Feed::AsLive, false, &mut debug).unwrap();
+        let path = debug.finish("test", &report.text).unwrap();
+        let md = std::fs::read_to_string(path).unwrap();
+        assert!(md.contains("live found e4"), "{md}");
+        assert!(md.contains("typed by hand: e5"), "{md}");
+        assert!(md.contains("typed by hand: Nf3"), "{md}");
+        assert!(md.contains("the replay differs from the live game on g1 f3"), "the replay was behind on Nf3: {md}");
+        assert!(md.contains("the replay found e4"), "a move that fits the game is a line: {md}");
+        assert!(md.contains("game over"), "{md}");
+        assert!(md.contains("img/cam0-"), "the pictures are shown: {md}");
+        assert!(out.join("img/b0003-replay.svg").is_file());
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&out).ok();
     }
 
     #[test]

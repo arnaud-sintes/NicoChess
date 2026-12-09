@@ -57,7 +57,33 @@ level (3.5 at most), and the flicker of that mean from one picture to the next i
 
 - x264, preset `veryfast`, `-threads 2`, `-pix_fmt yuv420p`, a key picture every 50 pictures, Matroska.
   Fast enough with two threads (about five times faster than real time, about half a core), so that the tracker keeps
-  its cores; `ffmpeg` runs at a lower priority on Windows.
+  its cores. `ffmpeg` runs at the priority of the program (see the next section: at a lower one it was starved).
+
+## Why the recording of 2026-12-07 lost most of its pictures: the encoder was starved
+
+A tester's PC (0.12.0, `--record-all`, camera plus depth view, an `ffmpeg` at below normal priority, as above) encoded about
+7400 pictures in 35 minutes (3.6 a second) against about 47 offered every second: the 2 GB queue was full in 90 seconds and
+92% of the pictures were left out. The PC was busy: its tracker, which takes 7 ms a look, had a look that took 3.5 s. Nothing
+in the log says how many processors it has, so the cause was reproduced here instead (a small program that feeds 150
+pictures of 1280x720, with noise, through the program's own `VideoWriter` and the same `ffmpeg`, with the processors it may
+use limited by an affinity mask and busy threads of normal priority standing for the tracker, the cameras and the page):
+
+| Processors, encoders, busy threads | Pictures a second for each encoder, `ffmpeg` below normal | Same, `ffmpeg` at normal priority |
+|---|---|---|
+| all 24, 1, 0 | 170 | |
+| all 24, 2, 0 | 118 | |
+| 2 (one core), 2, 0 | 57 | |
+| 2 (one core), 2, 1 | 22 to 32 | 54 to 56 |
+| 2 (one core), 2, 2 | **0.2** | **34** |
+| 4 (two cores), 2, 4 | **1.8 to 2.5** | **62 to 63** |
+
+The cost of an encoder is not small: a camera needs about 0.6 of a core of a fast PC at 25 pictures a second (above), and the
+depth view and the conversion of the pictures come on top. As long as the processors have room `ffmpeg` is fast. When they
+are all busy a thread of lower priority only runs when the others wait, so the encoder starves and the recording is lost.
+From 0.13.0 the encoder has the priority of the program, and the recording says how long handing each picture to `ffmpeg`
+takes (`closed`, `video_encoders`), how many processors the PC has (`closed`, `host`) and, while it is behind, how many pictures
+the encoders have written and how long each took (`backlog`, `encoded`, `write_ms`). Not shown: whether the tester's PC was
+starved the same way (the new lines will tell on the next recording); this is what the measurements here support.
 - Camera: `-crf 23` (11.6 KB a picture, 21 times smaller than JPEG). The tracker decided the same as on the JPEG
   pictures on both recordings; the keyframes of `tools/groundtruth` number 28 instead of 26 on the clean game, and a
   crop still reads as well as the original. `-crf 20` (31 KB a picture, 8 times smaller than JPEG) gave the keyframes
